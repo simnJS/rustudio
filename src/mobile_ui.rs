@@ -1804,6 +1804,100 @@ fn glass_frame(margin: Margin, rounding: u8, opacity: f32) -> Frame {
 }
 
 const TOOL_SETTINGS_ITEM_COUNT: usize = 8;
+/// The first tool settings are the Move and Rotate increments.
+const TOOL_SETTINGS_INCREMENTS: usize = 2;
+
+/// Where the Move and Rotate increments go among the Tools bar's `items`: at the
+/// first separator, so right after the Move / Scale / Rotate tools and on screen
+/// before any scrolling. Without one, after all the items with the other settings.
+fn tools_increments_at(items: &[MenuItem]) -> usize {
+    items.iter().position(|it| matches!(it, MenuItem::Separator)).unwrap_or(items.len())
+}
+
+/// The Move or Rotate increment popover: a title with the snap's On / Off
+/// switch, the usual steps, and a box to type any other. True when a step was
+/// picked (the popover then closes).
+fn increment_editor(
+    ui: &mut egui::Ui,
+    title: &str,
+    unit: &str,
+    steps: &[f32],
+    range: std::ops::RangeInclusive<f32>,
+    // Dragging the box: change per point, and rounding to 1 / the second.
+    (drag_speed, drag_round): (f64, f64),
+    on: &mut bool,
+    inc: &mut f32,
+    changed: &mut bool,
+) -> bool {
+    const ROW_H: f32 = 40.0;
+    const GAP: f32 = 5.0;
+    let full_w = ui.available_width();
+    let mut picked = false;
+    ui.spacing_mut().item_spacing = Vec2::splat(GAP);
+    ui.horizontal(|ui| {
+        ui.set_min_height(ROW_H);
+        ui.label(RichText::new(title).size(13.0).strong().color(theme::text()));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let pill = egui::Button::new(
+                RichText::new(if *on { "Snap On" } else { "Snap Off" })
+                    .size(12.0)
+                    .strong()
+                    .color(if *on { theme::text_on(theme::success()) } else { theme::text_dim() }),
+            )
+            .fill(if *on { theme::success() } else { glass_ink(16) })
+            .corner_radius(10.0);
+            if ui.add_sized([76.0, ROW_H], pill).clicked() {
+                *on = !*on;
+                *changed = true;
+            }
+        });
+    });
+    let step_w = ((full_w - 2.0 * GAP) / 3.0).floor();
+    for row in steps.chunks(3) {
+        ui.horizontal(|ui| {
+            for &step in row {
+                let active = *on && (*inc - step).abs() < 0.01;
+                let btn = egui::Button::new(
+                    RichText::new(format!("{step}{unit}"))
+                        .size(13.0)
+                        .strong()
+                        .color(if active { theme::text_on(theme::accent()) } else { theme::text() }),
+                )
+                .fill(if active { theme::accent() } else { glass_ink(16) })
+                .corner_radius(8.0);
+                if ui.add_sized([step_w, ROW_H], btn).clicked() {
+                    *inc = step;
+                    *on = true;
+                    *changed = true;
+                    picked = true;
+                }
+            }
+        });
+    }
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [step_w, ROW_H],
+            egui::Label::new(RichText::new("Custom").size(12.5).color(theme::text_dim())),
+        );
+        let (min, max) = (*range.start(), *range.end());
+        let resp = ui.add_sized(
+            [2.0 * step_w + GAP, ROW_H],
+            egui::DragValue::new(inc)
+                .speed(drag_speed)
+                .range(range)
+                .max_decimals(4)
+                .suffix(unit),
+        );
+        if resp.changed() {
+            if resp.dragged() {
+                *inc = ((*inc as f64 * drag_round).round() / drag_round).clamp(min as f64, max as f64) as f32;
+            }
+            *on = true;
+            *changed = true;
+        }
+    });
+    picked
+}
 
 /// Computes the total scrollable content span (width when `horizontal`, height
 /// when vertical) of the top Tools bar combining its configured `items`, a
@@ -7719,22 +7813,9 @@ impl Editor {
                                                     }
                                                     _ => None,
                                                 });
-                                            let move_lbl = if !self.game.snap_move {
-                                                "Off".to_string()
-                                            } else if self.game.move_inc < 1.0 {
-                                                format!("{:.2}", self.game.move_inc)
-                                                    .trim_end_matches('0')
-                                                    .trim_end_matches('.')
-                                                    .to_string()
-                                                    + "s"
-                                            } else {
-                                                format!("{}s", self.game.move_inc)
-                                            };
-                                            let rot_lbl = if !self.game.snap_rotate {
-                                                "Off".to_string()
-                                            } else {
-                                                format!("{}°", self.game.rotate_inc.round() as i32)
-                                            };
+                                            // The value even with the snap off (the tile is then not lit).
+                                            let move_lbl = format!("{} st", crate::properties::fmt_num(self.game.move_inc as f64));
+                                            let rot_lbl = format!("{}°", crate::properties::fmt_num(self.game.rotate_inc as f64));
                                             let open_pop = self.mobile_ui.tool_settings_popover.map(|(k, _)| k);
                                             [
                                                 ("ruler-2", move_lbl, "Move Increment", self.game.snap_move || open_pop == Some(ToolSettingsPopover::MoveInc), None, 0),
@@ -7747,11 +7828,11 @@ impl Editor {
                                                 ("cube", "Part".into(), "Insert Part", open_pop == Some(ToolSettingsPopover::InsertPart), None, 7),
                                             ]
                                         });
-                                    let mut draw_tool_settings = |ui: &mut egui::Ui| {
+                                    let mut draw_tool_settings = |ui: &mut egui::Ui, which: std::ops::Range<usize>| {
                                         let Some(entries) = tool_settings_entries.as_ref() else {
                                             return;
                                         };
-                                        for (ic, lbl, tip, active, swatch, kind_id) in entries {
+                                        for (ic, lbl, tip, active, swatch, kind_id) in &entries[which] {
                                             let bresp = if use_icon_labels {
                                                 icon_labeled_pill(ui, ic, lbl, tile_w, tile_h, *active, theme::text(), tip)
                                             } else {
@@ -8093,13 +8174,20 @@ impl Editor {
                                                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                                     ui.set_min_height(tile_h);
                                                     ui.spacing_mut().item_spacing = Vec2::new(item_spacing_px, 0.0);
-                                                    draw_item_slice(ui, visible_items);
+                                                    let (first, rest) = visible_items.split_at(tools_increments_at(visible_items));
+                                                    draw_item_slice(ui, first);
+                                                    let mut settings = 0..TOOL_SETTINGS_ITEM_COUNT;
+                                                    if !rest.is_empty() {
+                                                        draw_tool_settings(ui, 0..TOOL_SETTINGS_INCREMENTS);
+                                                        draw_item_slice(ui, rest);
+                                                        settings.start = TOOL_SETTINGS_INCREMENTS;
+                                                    }
                                                     if !visible_items.is_empty() {
                                                         let sz = Vec2::new(1.0, (btn_sz - 8.0).max(12.0));
                                                         let sep = ui.allocate_exact_size(sz, Sense::hover()).0;
                                                         ui.painter().rect_filled(sep, 0.0, glass_ink(34));
                                                     }
-                                                    draw_tool_settings(ui);
+                                                    draw_tool_settings(ui, settings);
                                                 });
                                             });
                                         let actual_w = scroll_out.content_size.x.max(tools_content_w);
@@ -8128,13 +8216,20 @@ impl Editor {
                                                 ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
                                                     ui.set_min_width(tools_vert_w);
                                                     ui.spacing_mut().item_spacing = Vec2::new(0.0, item_spacing_px);
-                                                    draw_item_slice(ui, visible_items);
+                                                    let (first, rest) = visible_items.split_at(tools_increments_at(visible_items));
+                                                    draw_item_slice(ui, first);
+                                                    let mut settings = 0..TOOL_SETTINGS_ITEM_COUNT;
+                                                    if !rest.is_empty() {
+                                                        draw_tool_settings(ui, 0..TOOL_SETTINGS_INCREMENTS);
+                                                        draw_item_slice(ui, rest);
+                                                        settings.start = TOOL_SETTINGS_INCREMENTS;
+                                                    }
                                                     if !visible_items.is_empty() {
                                                         let sz = Vec2::new((btn_sz - 8.0).max(12.0), 1.0);
                                                         let sep = ui.allocate_exact_size(sz, Sense::hover()).0;
                                                         ui.painter().rect_filled(sep, 0.0, glass_ink(34));
                                                     }
-                                                    draw_tool_settings(ui);
+                                                    draw_tool_settings(ui, settings);
                                                 });
                                             });
                                         let actual_h = scroll_out.content_size.y.max(tools_content_h);
@@ -8519,13 +8614,13 @@ impl Editor {
         };
         let pop_w = match kind {
             ToolSettingsPopover::Material => (screen.width() - insets[0] - insets[2] - 24.0).clamp(240.0, 310.0),
-            ToolSettingsPopover::MoveInc | ToolSettingsPopover::RotInc => 228.0,
+            ToolSettingsPopover::MoveInc | ToolSettingsPopover::RotInc => 248.0,
             ToolSettingsPopover::InsertPart => 220.0,
         };
         let x = anchor
             .x
             .clamp(screen.min.x + insets[0].max(8.0), (screen.max.x - insets[2].max(8.0) - pop_w).max(screen.min.x + 8.0));
-        let y = anchor.y.clamp(screen.min.y + insets[1].max(6.0) + 46.0, (screen.max.y - insets[3].max(8.0) - 180.0).max(screen.min.y + 52.0));
+        let y = anchor.y.clamp(screen.min.y + insets[1].max(6.0) + 46.0, (screen.max.y - insets[3].max(8.0) - 200.0).max(screen.min.y + 52.0));
 
         let mut close = false;
         let mut pending_insert: Option<&'static str> = None;
@@ -8539,103 +8634,44 @@ impl Editor {
                 glass_frame(Margin::same(10), 14, 0.96).show(ui, |ui| {
                     ui.set_width(pop_w - 20.0);
                     match kind {
-                        ToolSettingsPopover::MoveInc => {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Move Increment").size(12.5).strong().color(theme::text()));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.checkbox(&mut self.game.snap_move, "Snap").changed() {
-                                        android_bridge::haptic(HapticKind::Tick);
-                                        self.ui.layout_dirty = true;
-                                    }
-                                });
-                            });
-                            ui.add_space(6.0);
-                            let presets: [f32; 6] = [0.125, 0.25, 0.5, 1.0, 2.0, 4.0];
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                                for s in presets {
-                                    let active = self.game.snap_move && (self.game.move_inc - s).abs() < 0.01;
-                                    let btn = egui::Button::new(
-                                        RichText::new(format!("{s}")).size(12.0).color(if active { Color32::WHITE } else { theme::text() }).strong(),
-                                    )
-                                    .fill(if active { theme::accent() } else { glass_ink(16) })
-                                    .corner_radius(8.0);
-                                    if ui.add_sized([58.0, 30.0], btn).clicked() {
-                                        android_bridge::haptic(HapticKind::Tick);
-                                        self.game.move_inc = s;
-                                        self.game.snap_move = true;
-                                        self.ui.layout_dirty = true;
-                                        self.show_mobile_toast("ruler-2", format!("Move: {s} studs"), ActionToastTone::Neutral);
-                                        close = true;
-                                    }
-                                }
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Custom").size(11.5).color(theme::text_dim()));
-                                let dv = egui::DragValue::new(&mut self.game.move_inc)
-                                    .speed(0.05)
-                                    .range(0.01..=512.0)
-                                    .max_decimals(4)
-                                    .suffix(" st");
-                                let resp = ui.add(dv);
-                                if resp.changed() {
-                                    if resp.dragged() {
-                                        self.game.move_inc = ((self.game.move_inc as f64 * 100.0).round() / 100.0).clamp(0.01, 512.0) as f32;
-                                    }
-                                    self.game.snap_move = true;
-                                    self.ui.layout_dirty = true;
-                                }
-                            });
-                        }
-                        ToolSettingsPopover::RotInc => {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Rotate Increment").size(12.5).strong().color(theme::text()));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.checkbox(&mut self.game.snap_rotate, "Snap").changed() {
-                                        android_bridge::haptic(HapticKind::Tick);
-                                        self.ui.layout_dirty = true;
-                                    }
-                                });
-                            });
-                            ui.add_space(6.0);
-                            let presets: [f32; 6] = [5.0, 15.0, 30.0, 45.0, 60.0, 90.0];
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
-                                for deg in presets {
-                                    let active = self.game.snap_rotate && (self.game.rotate_inc - deg).abs() < 0.1;
-                                    let btn = egui::Button::new(
-                                        RichText::new(format!("{}°", deg as i32)).size(12.0).color(if active { Color32::WHITE } else { theme::text() }).strong(),
-                                    )
-                                    .fill(if active { theme::accent() } else { glass_ink(16) })
-                                    .corner_radius(8.0);
-                                    if ui.add_sized([58.0, 30.0], btn).clicked() {
-                                        android_bridge::haptic(HapticKind::Tick);
-                                        self.game.rotate_inc = deg;
-                                        self.game.snap_rotate = true;
-                                        self.ui.layout_dirty = true;
-                                        self.show_mobile_toast("rotate-clockwise-2", format!("Rotate: {}°", deg as i32), ActionToastTone::Neutral);
-                                        close = true;
-                                    }
-                                }
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Custom").size(11.5).color(theme::text_dim()));
-                                let dv = egui::DragValue::new(&mut self.game.rotate_inc)
-                                    .speed(1.0)
-                                    .range(0.1..=180.0)
-                                    .max_decimals(3)
-                                    .suffix("°");
-                                let resp = ui.add(dv);
-                                if resp.changed() {
-                                    if resp.dragged() {
-                                        self.game.rotate_inc = ((self.game.rotate_inc as f64 * 10.0).round() / 10.0).clamp(0.1, 180.0) as f32;
-                                    }
-                                    self.game.snap_rotate = true;
-                                    self.ui.layout_dirty = true;
-                                }
-                            });
+                        ToolSettingsPopover::MoveInc | ToolSettingsPopover::RotInc => {
+                            let mut changed = false;
+                            let game = &mut self.game;
+                            // The desktop ribbon's ranges and drag rounding.
+                            close = if kind == ToolSettingsPopover::MoveInc {
+                                increment_editor(
+                                    ui,
+                                    "Move Increment",
+                                    " st",
+                                    &[0.125, 0.25, 0.5, 1.0, 2.0, 4.0],
+                                    0.01..=512.0,
+                                    (0.05, 100.0),
+                                    &mut game.snap_move,
+                                    &mut game.move_inc,
+                                    &mut changed,
+                                )
+                            } else {
+                                increment_editor(
+                                    ui,
+                                    "Rotate Increment",
+                                    "°",
+                                    &[5.0, 15.0, 30.0, 45.0, 60.0, 90.0],
+                                    0.1..=180.0,
+                                    (1.0, 10.0),
+                                    &mut game.snap_rotate,
+                                    &mut game.rotate_inc,
+                                    &mut changed,
+                                )
+                            };
+                            if changed {
+                                android_bridge::haptic(HapticKind::Tick);
+                                self.ui.layout_dirty = true;
+                            }
+                            if close && kind == ToolSettingsPopover::MoveInc {
+                                self.show_mobile_toast("ruler-2", format!("Move: {} studs", self.game.move_inc), ActionToastTone::Neutral);
+                            } else if close {
+                                self.show_mobile_toast("rotate-clockwise-2", format!("Rotate: {}°", self.game.rotate_inc), ActionToastTone::Neutral);
+                            }
                         }
                         ToolSettingsPopover::Material => {
                             ui.horizontal(|ui| {
@@ -14195,6 +14231,160 @@ mod tests {
             "landscape play pill [{lx}, {}] must stay left of wide top_right (520)",
             lx + l_w
         );
+    }
+
+    #[test]
+    fn mobile_default_tools_bar_shows_both_increments_without_scrolling() {
+        use super::{compute_tools_bar_content_span, tools_increments_at, TOOL_SETTINGS_INCREMENTS};
+        use rustudio_core::mobile_layout::{MobileLayoutConfig, WidgetKind};
+
+        let cfg = MobileLayoutConfig::default();
+        let WidgetKind::Bar { items, .. } = &cfg.widget("tools").unwrap().kind else {
+            panic!("the Tools widget is a bar");
+        };
+        let at = tools_increments_at(items);
+        // Tiles up to and with the increments, 38 wide and 2 apart.
+        let end = (at + TOOL_SETTINGS_INCREMENTS) as f32 * 40.0 - 2.0;
+        // 357: the bar's inner width on a 393-point wide phone (the test above).
+        assert!(end <= 357.0, "the increments end at {end}");
+        assert!(compute_tools_bar_content_span(items, true, true, 38.0, 37.0, 30.0, 2.0) > 357.0);
+        assert_eq!(tools_increments_at(&items[..at]), at, "no separator: after all the items");
+    }
+
+    #[test]
+    fn mobile_tools_bar_increments_open_by_tap_and_set_the_editor_snaps() {
+        use super::ToolSettingsPopover;
+        use crate::app::{Editor, Harness, RustudioApp};
+
+        for size in [egui::vec2(393.0, 852.0), egui::vec2(852.0, 393.0)] {
+            let ctx = egui::Context::default();
+            rustudio_engine::ti::install(&ctx);
+            let mut harness = Harness::test_empty();
+            harness.no_plugins = true;
+            harness.no_addons = true;
+            let mut app = RustudioApp::new_in(&ctx, None, None, None, harness, false);
+            let ed = &mut app.ed;
+            ed.start.visible = false;
+            (ed.game.snap_move, ed.game.move_inc) = (false, 1.0);
+            (ed.game.snap_rotate, ed.game.rotate_inc) = (false, 45.0);
+            let mut time = 0.0_f64;
+            let mut frame = |ed: &mut Editor, events: Vec<egui::Event>| {
+                time += 0.025;
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    time: Some(time),
+                    predicted_dt: 0.025,
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| ed.mobile_editor_ui(ui, &ctx));
+                out.textures_delta.clear();
+            };
+            let mut tap = |ed: &mut Editor, pos: Pos2| {
+                for (phase, pressed) in [(egui::TouchPhase::Start, true), (egui::TouchPhase::End, false)] {
+                    let events = vec![
+                        egui::Event::Touch {
+                            device_id: egui::TouchDeviceId(1),
+                            id: egui::TouchId(1),
+                            phase,
+                            pos,
+                            force: None,
+                        },
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ];
+                    frame(ed, events);
+                }
+                for _ in 0..4 {
+                    frame(ed, vec![]);
+                }
+            };
+            // (a tap outside everything, to lay the bar out)
+            tap(ed, Pos2::new(-5.0, -5.0));
+            let bar = ed.mobile_ui.widget_rects["tools"];
+            // The sixth and seventh tiles, 38 wide and 2 apart inside a margin of 6.
+            let tile = |i: f32| Pos2::new(bar.min.x + 6.0 + i * 40.0 + 19.0, bar.center().y);
+
+            tap(ed, tile(5.0));
+            let (kind, at) = ed.mobile_ui.tool_settings_popover.expect("the Move increment tile opens its box");
+            assert_eq!(kind, ToolSettingsPopover::MoveInc, "at {size}");
+            // The last step (4 st): third column, second row of steps.
+            let last_step = |at: Pos2| Pos2::new(at.x.clamp(8.0, size.x - 256.0) + 10.0 + 190.0, at.y + 10.0 + 110.0);
+            tap(ed, last_step(at));
+            assert!(ed.game.snap_move && ed.game.move_inc == 4.0, "{size}: {}", ed.game.move_inc);
+            assert!(ed.mobile_ui.tool_settings_popover.is_none(), "picking a step closes the box");
+
+            tap(ed, tile(6.0));
+            let (kind, at) = ed.mobile_ui.tool_settings_popover.expect("the Rotate increment tile opens its box");
+            assert_eq!(kind, ToolSettingsPopover::RotInc, "at {size}");
+            tap(ed, last_step(at));
+            assert!(ed.game.snap_rotate && ed.game.rotate_inc == 90.0, "{size}: {}", ed.game.rotate_inc);
+        }
+    }
+
+    #[test]
+    fn mobile_increment_popover_picks_types_and_switches_snap() {
+        let ctx = egui::Context::default();
+        let (mut on, mut inc) = (true, 1.0_f32);
+        let mut frame = |on: &mut bool, inc: &mut f32, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::Vec2::new(393.0, 852.0))),
+                events,
+                ..Default::default()
+            };
+            let (mut picked, mut changed) = (false, false);
+            let mut out = ctx.run_ui(raw, |ui| {
+                ui.set_width(228.0);
+                picked = super::increment_editor(
+                    ui, "Move Increment", " st", &[0.125, 0.25, 0.5, 1.0, 2.0, 4.0], 0.01..=512.0, (0.05, 100.0), on, inc, &mut changed,
+                );
+            });
+            out.textures_delta.clear();
+            (picked, changed)
+        };
+        let click = |pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            [vec![egui::Event::PointerMoved(pos), button(true)], vec![button(false)]]
+        };
+        frame(&mut on, &mut inc, vec![]);
+
+        // The switch, at the right of the title row.
+        for ev in click(Pos2::new(200.0, 20.0)) {
+            frame(&mut on, &mut inc, ev);
+        }
+        assert!(!on && inc == 1.0, "the switch only turns the snap off");
+
+        // The last step of the second row (4 st) also turns it on again.
+        let [down, up] = click(Pos2::new(190.0, 110.0));
+        frame(&mut on, &mut inc, down);
+        assert_eq!(frame(&mut on, &mut inc, up), (true, true));
+        assert!(on && inc == 4.0, "picked {inc}");
+
+        // The box: a tap edits it, and any increment can be typed.
+        for ev in click(Pos2::new(150.0, 155.0)) {
+            frame(&mut on, &mut inc, ev);
+        }
+        frame(&mut on, &mut inc, vec![]);
+        frame(&mut on, &mut inc, vec![egui::Event::Text("3.5".into())]);
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut on, &mut inc, vec![enter]);
+        assert!(on && (inc - 3.5).abs() < 1e-6, "typed {inc}");
     }
 
     #[test]
