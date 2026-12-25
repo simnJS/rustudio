@@ -26,6 +26,12 @@
 //! - Immediate: "Maximum event re-entrancy depth exceeded for {}.{} when
 //! calling {} on line {} in {}". The
 //!   depth constant for this path wasn't located; it uses the same 80.
+//! - ScriptContext.Error, immediate: an error its own handler raises fires it
+//!   again inside that handler, so the depth above ends a handler that always
+//!   raises. At the limit the outermost fire drops the errors still queued:
+//!   with two such handlers each level would otherwise fire two more, and the
+//!   script timeout can't end that (past it every handler raises at once).
+//!   Dropping them is an estimate: Studio's own cut wasn't measured.
 
 use super::*;
 
@@ -100,6 +106,9 @@ impl SignalMode {
 pub struct Reentry {
     pub map: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), u32>,
     pub inline: Option<((Ref, rbx_dom_weak::Ustr), u32)>,
+    /// ScriptContext.Error reached the limit: its fires are dropped until
+    /// the outermost one returns.
+    errors_cut: bool,
 }
 
 impl Reentry {
@@ -207,7 +216,10 @@ fn deliver_immediate(lua: &Lua, r: Ref, name: rbx_dom_weak::Ustr, args: Vec<Valu
         Some(d) => d,
         None => return false,
     };
-    if depth > MAX_REENTRANCY && has_handlers(lua, &key, seq) {
+    let is_error = name == rustudio_core::ukey!("Error");
+    if is_error && unsafe { lua.with_fast_slot_mut::<SLOT_REENTRY, Reentry, _>(|re| re.errors_cut) } == Some(true) {
+        // Dropped: this chain of errors was cut already.
+    } else if depth > MAX_REENTRANCY && has_handlers(lua, &key, seq) {
         let (func, line, src) = signals(lua)
             .ok()
             .and_then(|s| s.conns.get(&key).and_then(|v| v.first().map(|c| c.func.info())))
@@ -230,11 +242,27 @@ fn deliver_immediate(lua: &Lua, r: Ref, name: rbx_dom_weak::Ustr, args: Vec<Valu
         if let Ok(mut w) = world(lua) {
             w.output.push((Level::Error, msg));
         }
+        if is_error {
+            unsafe {
+                lua.with_fast_slot_mut::<SLOT_REENTRY, Reentry, _>(|re| re.errors_cut = true);
+            }
+        }
     } else {
         deliver(lua, &key, args, seq);
+        if is_error {
+            // The errors its handlers raised, one level deeper. Left to
+            // flush_immediate's own loop they'd start again from depth 1,
+            // forever when a handler always raises.
+            flush_immediate(lua);
+        }
     }
     unsafe {
-        lua.with_fast_slot_mut::<SLOT_REENTRY, Reentry, _>(|re| re.leave(&key));
+        lua.with_fast_slot_mut::<SLOT_REENTRY, Reentry, _>(|re| {
+            re.leave(&key);
+            if is_error && depth == 1 {
+                re.errors_cut = false;
+            }
+        });
     }
     true
 }
@@ -1276,6 +1304,40 @@ mod tests {
     }
 
     #[test]
+    fn an_error_listener_that_raises_stops_at_the_limit() {
+        // (one listener, then two: each level would fire two more)
+        for listeners in [1, 2] {
+            let src = format!(
+                r#"
+                local n = 0
+                for i = 1, {listeners} do
+                    game:GetService("ScriptContext").Error:Connect(function()
+                        n += 1
+                        error("heard")
+                    end)
+                end
+                task.spawn(function() error("first") end)
+                task.wait(0.1)
+                print("HEARD", n)
+                n = 0
+                task.spawn(function() error("second") end)
+                task.wait(0.1)
+                print("AGAIN", n)
+                "#
+            );
+            let out = run(Some(1), &src);
+            let limit = (listeners * MAX_REENTRANCY).to_string();
+            assert_eq!(line(&out, "HEARD"), limit, "{out:?}");
+            assert_eq!(line(&out, "AGAIN"), limit, "{out:?}");
+            let cuts = out
+                .iter()
+                .filter(|(_, m)| m.starts_with("Maximum event re-entrancy depth exceeded for ScriptContext.Error when calling "))
+                .count();
+            assert_eq!(cuts, 2, "{out:?}");
+        }
+    }
+
+    #[test]
     fn deferred_tasks_and_fires_share_order_and_depth() {
         let out = run(Some(2), r#"
             local e, log = Instance.new('BindableEvent'), {}
@@ -1523,5 +1585,48 @@ mod tests {
         assert!(errors[0].starts_with("Script timeout: exhausted allowed execution time for the current resumption point\n"), "{out:?}");
         // (the line of the spin call in the deferred function: 17 of the source)
         assert!(errors[1].contains(":17: Script timeout: exhausted allowed execution time"), "{out:?}");
+    }
+
+    /// Roblox's chat scripts listen to ScriptContext.Error: past the script
+    /// timeout each error makes that listener time out too, which is one more
+    /// error to hear.
+    #[test]
+    fn a_script_timeout_heard_by_an_error_listener_ends() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let sss = d.find_child(root, "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("T").with_property(
+                "Source",
+                r#"
+                game:GetService("ScriptContext").Error:Connect(function()
+                    os.clock()
+                end)
+                task.delay(0.1, function() print("DONE", "yes") end)
+                local v = Instance.new("IntValue")
+                v.Changed:Connect(function()
+                    local s = os.clock()
+                    while os.clock() - s < 5 do end
+                end)
+                v.Value = 1
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.world_mut().unwrap().script_timeout = Some(0.3);
+        crate::runtime::use_game_clock(&rt.lua);
+        rt.run_script(s);
+        for _ in 0..12 {
+            rt.step(1.0 / 60.0);
+        }
+        let out = rt.leave().output;
+        assert_eq!(line(&out, "DONE"), "yes", "{out:?}");
+        // (line 3 of the source: the listener's os.clock)
+        let heard = out.iter().filter(|(l, m)| *l == Level::Error && m.contains("Script timeout") && m.contains(", Line 3\n")).count();
+        assert_eq!(heard, MAX_REENTRANCY as usize, "{out:?}");
     }
 }
