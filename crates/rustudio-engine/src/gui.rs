@@ -36,6 +36,7 @@ const GUI_DECODES_IN_FLIGHT: usize = 16;
 #[path = "gui_input.rs"]
 mod input;
 pub use input::InlineEditResult;
+pub(crate) use input::surface_studs_canvas;
 #[path = "gui_message.rs"]
 mod message;
 #[path = "gui_walk.rs"]

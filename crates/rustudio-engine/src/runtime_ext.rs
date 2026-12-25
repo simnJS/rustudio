@@ -9526,9 +9526,14 @@ fn gui_rect(w: &World, r: Ref, depth: usize) -> ([f32; 2], [f32; 2]) {
                 ([bar.min.x, bar.min.y - inset], (bar.max - bar.min).to_array())
             }
             "ScreenGui" => ([0.0, 0.0], [screen[0], screen[1] - inset]),
-            "SurfaceGui" => match d.prop(r, "CanvasSize") {
-                Some(Variant::Vector2(v)) => ([0.0, 0.0], [v.x, v.y]),
-                _ => ([0.0, 0.0], [800.0, 600.0]),
+            // (the edit DataModel hands scripts no drawn layout: one sized in
+            // PixelsPerStud answers the canvas the edit view draws it on)
+            "SurfaceGui" => match (w.mode == crate::runtime::RunMode::Edit).then(|| crate::gui::surface_studs_canvas(d, r)).flatten() {
+                Some(canvas) => ([0.0, 0.0], canvas),
+                None => match d.prop(r, "CanvasSize") {
+                    Some(Variant::Vector2(v)) => ([0.0, 0.0], [v.x, v.y]),
+                    _ => ([0.0, 0.0], [800.0, 600.0]),
+                },
             },
             // A server has no camera to project one with: 0 x 0 (REE server
             // gui_server "billboard 0 0 @ 0 0 frame 30 30 @ 3 4").

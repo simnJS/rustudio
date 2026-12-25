@@ -8174,6 +8174,17 @@ impl SurfaceGeo {
     }
 }
 
+/// The canvas a SurfaceGui draws on, read without a camera: with SizingMode
+/// PixelsPerStud its face's studs times PixelsPerStud, as `SurfaceGeo::new`
+/// works it out; None when that is its CanvasSize, or it is on no part.
+pub(crate) fn surface_studs_canvas(d: &Document, g: Ref) -> Option<[f32; 2]> {
+    let spec = SurfaceSpec::read(d, g)?;
+    let pps = spec.pixels_per_stud?;
+    let h = vec3_of(d.prop(spec.host, "Size")).unwrap_or(Vec3::ONE) * 0.5;
+    let (_, right, up) = surface_face_axes(spec.face);
+    Some([(right * h).length() * 2.0 * pps, (up * h).length() * 2.0 * pps])
+}
+
 /// A SurfaceGui's face (Enum.NormalId: Right 0, Top 1, Back 2, Left 3,
 /// Bottom 4, Front 5) in the part's own axes: (outward normal, canvas
 /// right, canvas up) [verified: matches Roblox]. Top and Bottom both run
