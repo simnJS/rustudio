@@ -3604,17 +3604,16 @@ impl Editor {
                     };
                     self.marquee_centres.begin_drag(&self.marquee_base);
                 } else if touch_look_mode && !(vm_active && !has_raw_touch) {
-                    // On touchscreens / Mobile UI, only allow instant 1-finger free-drag
-                    // of a selected part in `Tool::Select`. In Move/Scale/Rotate/Transform,
-                    // gizmo handles manipulate the part while dragging anywhere off a handle
-                    // (even over the selected part body) cleanly orbits the camera.
-                    let can_touch_drag_part = !self.mobile_ui.joystick_active
+                    // A mouse in the Mobile UI drags a selected part in `Tool::Select` at
+                    // once; a finger has to hold it first (below).
+                    let can_drag_part = !has_raw_touch
+                        && !self.mobile_ui.joystick_active
                         && self.mobile_ui.altitude_touch.is_none()
                         && self.mobile_ui.viewport_touches.len() <= 1
                         && self.screen_gui_at(p).is_none()
                         && self.tool == Tool::Select
                         && self.is_selected_draggable_at(rect, p);
-                    if can_touch_drag_part && self.start_part_drag(rect, p, false) {
+                    if can_drag_part && self.start_part_drag(rect, p, false) {
                         self.mobile_ui.context_popover = None;
                         self.mobile_ui.look_touch = None;
                         self.mobile_ui.long_press = None;
@@ -3623,6 +3622,59 @@ impl Editor {
                 } else {
                     self.begin_body_drag(rect, p, ctrl || shift);
                 }
+            }
+        }
+        // On touchscreens / Mobile UI, 1-finger free-drag of a selected part needs
+        // `Tool::Select` and a short hold: a finger that moves at once turns the camera.
+        // In Move/Scale/Rotate/Transform, gizmo handles manipulate the part while dragging
+        // anywhere off a handle (even over the selected part body) cleanly orbits the camera.
+        // Held longer, the finger has opened the long-press menu: moving on closes it and
+        // carries the part. (Not from `drag_started_by`, which also fires for a finger that
+        // only stays down.)
+        let mut touch_drag_started = false;
+        // The finger is forgotten here, once it is up or another comes down, and not in the
+        // touch block below: that one is skipped while a menu or popup is open.
+        let another_or_up = raw_touch_events.iter().any(|&(tid, phase, _)| {
+            phase == egui::TouchPhase::Start
+                || (phase != egui::TouchPhase::Move
+                    && self.mobile_ui.part_touch.is_some_and(|(id, ..)| id == tid))
+        });
+        if another_or_up || ctx.input(|i| !i.any_touches() || i.events.contains(&egui::Event::WindowFocused(false))) {
+            self.mobile_ui.part_touch = None;
+        }
+        if let Some((id, since, origin)) = self.mobile_ui.part_touch {
+            let slop = ctx.options(|o| o.input_options.max_click_dist);
+            let moved = raw_touch_events.iter().any(|&(tid, phase, pos)| {
+                tid == id && phase == egui::TouchPhase::Move && (pos - origin).length() > slop
+            });
+            if moved
+                && ctx.input(|i| i.time) - since >= mech::TOUCH_PART_DRAG_HOLD_S
+                && !in_play
+                && !in_game
+                && !alt
+                && !customizing
+                && !gui_gizmo_took
+                && !press_taken
+                && !brushing
+                && !modal_pick
+                && !box_select_active
+                && self.drag.is_none()
+                && self.part_drag.is_none()
+                && self.pinch_scale.is_none()
+                && !self.mobile_ui.joystick_active
+                && self.mobile_ui.altitude_touch.is_none()
+                && self.mobile_ui.viewport_touches.len() <= 1
+                && self.tool == Tool::Select
+                && self.is_selected_draggable_at(rect, origin)
+                && self.start_part_drag(rect, origin, false)
+            {
+                touch_drag_started = true;
+                self.mobile_ui.context_popover = None;
+                self.ui.viewport_menu_pos = None;
+                self.ui.viewport_menu_rect = None;
+                self.mobile_ui.look_touch = None;
+                self.mobile_ui.long_press = None;
+                crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
             }
         }
         if primary_drag {
@@ -3663,7 +3715,8 @@ impl Editor {
                 self.mobile_ui.suppress_look_until_no_touches = false;
             }
             self.finish_pinch_scale();
-            if self.part_drag.is_some() {
+            // (`ui_popup_open` can be the menu that a drag begun just now has closed)
+            if self.part_drag.is_some() && !touch_drag_started {
                 self.finish_part_drag();
             }
         }
@@ -3893,13 +3946,13 @@ impl Editor {
                                 && self.is_selected_draggable_at(rect, pos);
                             if self.mobile_ui.viewport_touches.len() == 1 {
                                 self.mobile_ui.touch_tap_origin = Some(pos);
+                                self.mobile_ui.part_touch = on_selected_part.then_some((id, touch_now, pos));
                             } else {
                                 self.mobile_ui.touch_tap_origin = None;
                             }
                             if self.mobile_ui.look_touch.is_none()
                                 && self.mobile_ui.viewport_touches.len() == 1
                                 && !self.mobile_ui.suppress_look_until_no_touches
-                                && !on_selected_part
                                 && !self.plugin_ui.adorn_or_gui_taken
                             {
                                 self.mobile_ui.look_touch = Some((id, pos));
@@ -3913,6 +3966,7 @@ impl Editor {
                         if let Some(slot) = self.mobile_ui.viewport_touches.iter_mut().find(|(tid, _)| *tid == id) {
                             slot.1 = pos;
                         }
+                        let mut part_takes_touch = false;
                         if let Some((lid, prev)) = &mut self.mobile_ui.look_touch {
                             if *lid == id {
                                 const LOOK_DEADZONE_DP: f32 = 10.0;
@@ -3920,7 +3974,13 @@ impl Editor {
                                 if !self.mobile_ui.look_touch_engaged {
                                     let offset = pos - origin;
                                     let dist = offset.length();
-                                    if dist > LOOK_DEADZONE_DP {
+                                    let part_held = self.mobile_ui.part_touch.is_some_and(|(pid, since, _)| {
+                                        pid == id && touch_now - since >= mech::TOUCH_PART_DRAG_HOLD_S
+                                    });
+                                    if dist > LOOK_DEADZONE_DP && part_held {
+                                        part_takes_touch = true;
+                                    } else if dist > LOOK_DEADZONE_DP {
+                                        self.mobile_ui.part_touch = None;
                                         self.mobile_ui.look_touch_engaged = true;
                                         secondary_look_delta += offset * ((dist - LOOK_DEADZONE_DP) / dist);
                                         *prev = pos;
@@ -3932,6 +3992,10 @@ impl Editor {
                                     secondary_look_active = true;
                                 }
                             }
+                        }
+                        if part_takes_touch {
+                            self.mobile_ui.look_touch = None;
+                            self.mobile_ui.look_touch_origin = None;
                         }
                     }
                     egui::TouchPhase::End | egui::TouchPhase::Cancel => {
@@ -9777,6 +9841,216 @@ pub(crate) mod gizmo_tests {
             ed.mobile_ui.context_popover.is_none(),
             "pausing after a camera drag must never open the long-press popover"
         );
+    }
+
+    /// One finger pressed on a selected part, kept still for `hold` seconds, then
+    /// dragged `travel` points; with `touch` false the same press comes from a mouse.
+    /// Gives how far the part went, how far the camera turned, and whether the
+    /// long-press menu was open before the drag and after the release.
+    fn drag_selected_part(hold: f64, travel: f32, touch: bool) -> (f32, f32, bool, bool) {
+        struct MobileUiGuard(Option<bool>);
+        impl Drop for MobileUiGuard {
+            fn drop(&mut self) {
+                TEST_MOBILE_UI.with(|c| c.set(self.0));
+            }
+        }
+        let _guard = MobileUiGuard(TEST_MOBILE_UI.with(|c| c.replace(Some(true))));
+
+        let part_pos = Vec3::new(0.0, 4.0, 0.0);
+        let (mut app, r, rect) = scale_test_editor(Vec3::new(4.0, 4.0, 4.0), part_pos);
+        let ed = &mut app.ed;
+        ed.tool = Tool::Select;
+        ed.start.visible = false;
+        assert!(ed.mobile_ui.layout.long_press_menu, "on by default");
+        // Something behind it: a carried part rests on what the pointer is over.
+        let ws = ed.game.doc.workspace().unwrap();
+        let wall = rustudio_core::doc::new_part("Wall", 1, Vec3::new(0.0, 4.0, -30.0), Vec3::new(400.0, 400.0, 1.0), [99, 95, 98]);
+        ed.game.doc.insert(ws, wall);
+        ed.game.scene.sync(&mut ed.game.doc);
+        let start = ed.game.cam.project(rect, part_pos).expect("part on screen");
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let mut run_frame = |ed: &mut Editor, time: f64, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                predicted_dt: 0.016,
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| ed.mobile_editor_ui(ui, &ctx));
+            out.textures_delta.clear();
+        };
+        let finger = |phase, pos| {
+            touch.then_some(egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                phase,
+                pos,
+                force: None,
+            })
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        run_frame(ed, 0.0, vec![]);
+        run_frame(ed, 0.05, vec![]);
+        let yaw = ed.game.cam.yaw;
+        let mut events: Vec<_> = finger(egui::TouchPhase::Start, start).into_iter().collect();
+        events.extend([egui::Event::PointerMoved(start), button(start, true)]);
+        run_frame(ed, 0.1, events);
+        // The long press is timed by the wall clock, the rest by egui's time.
+        std::thread::sleep(std::time::Duration::from_secs_f64(hold));
+        if hold > 0.0 {
+            run_frame(ed, 0.1 + hold - 0.01, vec![]);
+            run_frame(ed, 0.1 + hold, vec![]);
+        }
+        let menu_before = ed.mobile_ui.context_popover.is_some();
+        let mut pos = start;
+        for step in 1..=10 {
+            pos = start + egui::vec2(travel / 10.0 * step as f32, 0.0);
+            let mut events: Vec<_> = finger(egui::TouchPhase::Move, pos).into_iter().collect();
+            events.push(egui::Event::PointerMoved(pos));
+            run_frame(ed, 0.1 + hold + 0.016 * step as f64, events);
+        }
+        let mut events: Vec<_> = finger(egui::TouchPhase::End, pos).into_iter().collect();
+        events.push(button(pos, false));
+        run_frame(ed, 0.3 + hold, events);
+        assert_eq!(ed.game.doc.selection, vec![r]);
+        run_frame(ed, 0.35 + hold, vec![]);
+        assert!(ed.part_drag.is_none() && ed.mobile_ui.part_touch.is_none());
+        (
+            (part_size_pos(ed, r).1 - part_pos).length(),
+            (ed.game.cam.yaw - yaw).abs(),
+            menu_before,
+            ed.mobile_ui.context_popover.is_some(),
+        )
+    }
+
+    #[test]
+    fn mobile_touch_drag_on_a_selected_part_turns_the_camera_unless_held_first() {
+        let (moved, turned, ..) = drag_selected_part(0.0, 80.0, true);
+        assert!(moved < 1e-4, "a drag started at once must leave the part in place, moved {moved}");
+        assert!(turned > 1e-3, "a drag started at once must turn the camera");
+
+        let (moved, turned, menu, _) = drag_selected_part(mech::TOUCH_PART_DRAG_HOLD_S + 0.02, 80.0, true);
+        assert!(!menu, "this hold is shorter than a long press");
+        assert!(moved > 0.5, "a drag after a short hold must carry the part, moved {moved}");
+        assert!(turned < 1e-6, "carrying a part must not turn the camera");
+    }
+
+    #[test]
+    fn mobile_touch_drag_after_the_long_press_menu_opened_closes_it_and_moves_the_part() {
+        // (past 0.8 s, egui calls even a still finger a drag)
+        for hold in [0.5, 1.0] {
+            let (moved, turned, before, after) = drag_selected_part(hold, 80.0, true);
+            assert!(before, "a still finger opens the menu ({hold} s)");
+            assert!(moved > 0.5, "moving on must carry the part ({hold} s), moved {moved}");
+            assert!(!after, "and close the menu ({hold} s)");
+            assert!(turned < 1e-6);
+        }
+        let (moved, _, before, after) = drag_selected_part(1.0, 2.0, true);
+        assert!(before && after, "without moving on, the menu stays for a choice");
+        assert!(moved < 1e-4);
+    }
+
+    /// The desktop UI on a touch device: a finger holds the selected part until the
+    /// touch menu opens. Either it moves on, or it lifts and a new touch, with the
+    /// same id as Android gives it, swipes over the menu.
+    #[test]
+    fn desktop_ui_touch_menu_forgets_a_lifted_finger_and_yields_to_one_that_moves_on() {
+        let _mode = rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(false), Some(true));
+        for lift in [false, true] {
+            let part_pos = Vec3::new(0.0, 4.0, 0.0);
+            let (mut app, r, rect) = scale_test_editor(Vec3::new(4.0, 4.0, 4.0), part_pos);
+            let ed = &mut app.ed;
+            ed.tool = Tool::Select;
+            // Something behind it: a carried part rests on what the pointer is over.
+            let ws = ed.game.doc.workspace().unwrap();
+            let wall = rustudio_core::doc::new_part("Wall", 1, Vec3::new(0.0, 4.0, -30.0), Vec3::new(400.0, 400.0, 1.0), [99, 95, 98]);
+            ed.game.doc.insert(ws, wall);
+            ed.game.scene.sync(&mut ed.game.doc);
+            let start = ed.game.cam.project(rect, part_pos).expect("part on screen");
+            let ctx = egui::Context::default();
+            rustudio_engine::ti::install(&ctx);
+            let mut time = 0.0;
+            let mut frame = |ed: &mut Editor, touch: Option<(egui::TouchPhase, Pos2)>| {
+                time += 0.02;
+                let mut events = Vec::new();
+                if let Some((phase, pos)) = touch {
+                    events.push(egui::Event::Touch {
+                        device_id: egui::TouchDeviceId(1),
+                        id: egui::TouchId(0),
+                        phase,
+                        pos,
+                        force: None,
+                    });
+                    events.push(egui::Event::PointerMoved(pos));
+                    if phase != egui::TouchPhase::Move {
+                        events.push(egui::Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: phase == egui::TouchPhase::Start,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                }
+                let raw = egui::RawInput {
+                    screen_rect: Some(rect),
+                    time: Some(time),
+                    predicted_dt: 0.02,
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| ed.viewport_ui(ui));
+                });
+                out.textures_delta.clear();
+            };
+
+            frame(ed, None);
+            frame(ed, Some((egui::TouchPhase::Start, start)));
+            // The long press is timed by the wall clock, the hold by egui's time.
+            std::thread::sleep(std::time::Duration::from_millis(440));
+            for _ in 0..20 {
+                frame(ed, None);
+            }
+            assert!(ed.ui.viewport_menu_pos.is_some(), "a still finger opens the menu");
+            let mut from = start;
+            if lift {
+                frame(ed, Some((egui::TouchPhase::End, start)));
+                frame(ed, None);
+                from = ed.ui.viewport_menu_rect.expect("the menu stays open").center();
+                frame(ed, Some((egui::TouchPhase::Start, from)));
+            }
+            for step in 1..=10 {
+                frame(ed, Some((egui::TouchPhase::Move, from + egui::vec2(8.0 * step as f32, 0.0))));
+                assert!(!lift || ed.part_drag.is_none(), "a new touch must not carry the part");
+            }
+            frame(ed, Some((egui::TouchPhase::End, from + egui::vec2(80.0, 0.0))));
+            frame(ed, None);
+            let moved = (part_size_pos(ed, r).1 - part_pos).length();
+            if lift {
+                assert!(moved < 1e-4, "moved {moved}");
+            } else {
+                assert!(moved > 0.5, "the same finger moving on must carry the part, moved {moved}");
+                assert!(ed.ui.viewport_menu_pos.is_none(), "and close the menu");
+            }
+            assert!(ed.part_drag.is_none() && ed.mobile_ui.part_touch.is_none());
+        }
+    }
+
+    #[test]
+    fn mobile_mouse_drag_on_a_selected_part_moves_it_at_once() {
+        let (moved, turned, ..) = drag_selected_part(0.0, 80.0, false);
+        assert!(moved > 0.5, "a mouse drag must carry the part at once, moved {moved}");
+        assert!(turned < 1e-6);
     }
 
     #[test]

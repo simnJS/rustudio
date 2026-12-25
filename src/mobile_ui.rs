@@ -1476,6 +1476,9 @@ pub struct MobileUiState {
     /// Touch-down position of the latest single-finger viewport tap, so touch
     /// selection raycasts where the finger landed even if it rolls slightly on lift.
     pub touch_tap_origin: Option<Pos2>,
+    /// The finger that came down alone on a selected part, when and where: held
+    /// still for `mech::TOUCH_PART_DRAG_HOLD_S` it drags the part, else the camera.
+    pub part_touch: Option<(egui::TouchId, f64, Pos2)>,
     /// Active non-pad, non-gizmo touch fingers on the 3D viewport (used for
     /// 2-finger pinch-to-scale and 2-finger pan in main editing).
     pub viewport_touches: Vec<(egui::TouchId, Pos2)>,
@@ -1664,6 +1667,7 @@ impl Default for MobileUiState {
             look_touch_origin: None,
             look_touch_engaged: false,
             touch_tap_origin: None,
+            part_touch: None,
             viewport_touches: Vec::new(),
             two_finger_tap: TwoFingerTapUndo::default(),
             action_toast: None,
