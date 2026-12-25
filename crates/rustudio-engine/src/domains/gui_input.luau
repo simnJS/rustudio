@@ -4795,6 +4795,117 @@ local function touch_ui(obj, io)
         end
     end)
 end
+-- GuiObject.TouchTap / TouchLongPress / TouchPan / TouchPinch / TouchRotate /
+-- TouchSwipe, from the gestures UserInputService gets (library.luau
+-- `__rs_touch_event`; the thresholds are its recogniser's, crates/
+-- rustudio-player/src/touch.rs). The object is the one the finger pressed as
+-- it landed, `Gui::input_touches`' `top`: the topmost sinking button or
+-- TextBox, else the topmost Active object, else a button that doesn't sink
+-- (the docs' samples each set Active on the object they connect, and pan,
+-- pinch and turn on an Active frame through one that isn't).
+-- Estimates, stated by neither the docs nor a measurement:
+--  * an object neither Active nor a button hears none;
+--  * a gesture stays the object's until its End, wherever the finger goes;
+--  * one of two fingers is the object of the first to land on any;
+--  * once a ScrollingFrame, UIPageLayout, Draggable object or
+--    UIDragDetector moves with the finger, a begun gesture ends (its next
+--    event is an End) and no other begins, for the scroller or its content.
+local gesture_fingers = {} -- in landing order: { id, io, taken, held = {event = object} }
+local gesture_finger = {} -- event -> the finger of the last TouchPan / TouchPinch / TouchRotate
+-- (a lifted finger stays for the Tap or End that follows it)
+local function drop_lifted(id)
+    for i = #gesture_fingers, 1, -1 do
+        local f = gesture_fingers[i]
+        if f.lifted or f.id == id then table.remove(gesture_fingers, i) end
+    end
+end
+local function gesture_began(id, io)
+    drop_lifted(id)
+    table.insert(gesture_fingers, { id = id, io = io, held = {} })
+end
+-- (a finger's InputBegan on each object under it, the bottom one first)
+local function gesture_landed(obj, io)
+    for _, f in gesture_fingers do
+        if f.io == io and not f.lifted then
+            local pressable = isa(obj, "GuiButton") or isa(obj, "TextBox")
+            if pressable and not obj.Interactable then return end
+            if obj.Active then
+                if pressable then f.pressed = obj end
+                f.sunk = obj
+            elseif pressable then
+                f.loose = obj
+            end
+            if isa(obj, "ScrollingFrame") then f.scroller = true end
+            return
+        end
+    end
+end
+local function gesture_object(f)
+    return f.pressed or f.sunk or (not f.scroller and f.loose or nil)
+end
+-- The gestures come with positions only: the finger nearest to one
+-- (`down`: of those still down).
+local function finger_at(p, down)
+    local best, dist
+    for _, f in gesture_fingers do
+        if not (down and f.lifted) then
+            local d = (Vector2.new(f.io.Position.X, f.io.Position.Y) - p).Magnitude
+            if dist == nil or d < dist then best, dist = f, d end
+        end
+    end
+    return best
+end
+local function gui_gesture(event, positions, state, ...)
+    for _, id in G.touch_taken() do
+        for _, f in gesture_fingers do
+            if f.id == id then f.taken = true end
+        end
+    end
+    if event == "TouchSwipe" then
+        -- (the End of the pan it finishes has just come)
+        local f = gesture_finger.TouchPan
+        if f and f.panned and not f.taken then fire(f.panned, event, ...) end
+        return
+    elseif event == "TouchTap" then
+        local f = finger_at(positions[1])
+        local obj = f and not f.taken and gesture_object(f)
+        if obj then fire(obj, event, positions) end
+        return
+    end
+    local f
+    if event == "TouchLongPress" then
+        f = finger_at(positions[1], state ~= "End")
+    elseif state == "Begin" then
+        local on = {}
+        for _, p in positions do
+            local at = finger_at(p, true)
+            if at then on[at] = true end
+        end
+        for _, at in gesture_fingers do
+            if on[at] and gesture_object(at) then f = at break end
+        end
+        gesture_finger[event] = f
+    else
+        f = gesture_finger[event]
+    end
+    if not f then return end
+    if state == "Begin" then
+        local obj = not f.taken and gesture_object(f) or nil
+        f.held[event] = obj
+        if event == "TouchPan" then f.panned = obj end
+    end
+    local obj = f.held[event]
+    if not obj then return end
+    if f.taken then state = "End" end
+    if state == "End" then f.held[event] = nil end
+    local args = table.pack(...)
+    args[args.n + 1] = Enum.UserInputState[state]
+    fire(obj, event, positions, table.unpack(args, 1, args.n + 1))
+end
+__rs_gui_gesture = function(...)
+    local ok, err = pcall(gui_gesture, ...)
+    if not ok then log("error", "gui_input gesture: " .. tostring(err)) end
+end
 do
     local inner = __rs_touch_event
     if inner then
@@ -4804,11 +4915,21 @@ do
                 local io = __rs_touch_object(id)
                 local ok, err = pcall(touch_actions, kind, io, gpe or false)
                 if not ok then log("error", "gui_input touch: " .. tostring(err)) end
+                if kind == "Began" then
+                    gesture_began(id, io)
+                elseif kind == "Moved" then
+                    drop_lifted()
+                elseif kind == "Ended" then
+                    for _, f in gesture_fingers do
+                        if f.id == id then f.lifted = true end
+                    end
+                end
             end
             return r
         end
     end
     __rs_touch_ui = function(obj, io)
+        gesture_landed(obj, io)
         local ok, err = pcall(touch_ui, obj, io)
         if not ok then log("error", "gui_input touch: " .. tostring(err)) end
     end

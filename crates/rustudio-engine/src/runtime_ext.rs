@@ -14487,6 +14487,154 @@ mod tests {
         "#).exec().unwrap();
     }
 
+    /// A frame's gestures on GUI objects: `log` gets every GuiObject touch
+    /// event with its arguments; `touch` hands a finger to the objects under
+    /// it, bottom to top, as `Gui::input_touches` does.
+    fn gesture_client() -> Runtime {
+        let rt = device_client("iphone_14", false);
+        rt.lua.load(r#"
+            log = {}
+            local gui = Instance.new("ScreenGui", game.Players.Local.PlayerGui)
+            local function v(p) return p.X .. "," .. p.Y end
+            local function vs(ps) local t = {} for _, p in ps do table.insert(t, v(p)) end return table.concat(t, "/") end
+            function make(name, class, active, parent)
+                local o = Instance.new(class, parent or gui)
+                o.Name, o.Active = name, active
+                local function on(ev, f) o[ev]:Connect(function(...) table.insert(log, name .. "." .. ev .. " " .. f(...)) end) end
+                on("TouchTap", vs)
+                on("TouchLongPress", function(ps, st) assert(st.EnumType == Enum.UserInputState) return vs(ps) .. " " .. st.Name end)
+                on("TouchPan", function(ps, t, vel, st) return vs(ps) .. " " .. v(t) .. " " .. v(vel) .. " " .. st.Name end)
+                on("TouchPinch", function(ps, s, vel, st) return vs(ps) .. " " .. s .. " " .. vel .. " " .. st.Name end)
+                on("TouchRotate", function(ps, r, vel, st) return vs(ps) .. " " .. r .. " " .. vel .. " " .. st.Name end)
+                on("TouchSwipe", function(d, n) assert(d.EnumType == Enum.SwipeDirection) return d.Name .. " " .. n end)
+                return o
+            end
+            function touch(id, x, y, ...)
+                __rs_touch_event("Began", id, x, y, 0, 0, true)
+                for _, o in {...} do __rs_touch_ui(o, __rs_touch_object(id)) end
+            end
+            function move(id, x, y) __rs_touch_event("Moved", id, x, y, 1, 0, true) end
+            function lift(id, x, y) __rs_touch_event("Ended", id, x, y, 0, 0, true) end
+            function gesture(kind, ...) __rs_touch_event(kind, nil, nil, nil, nil, nil, true, ...) end
+        "#).exec().unwrap();
+        rt
+    }
+
+    fn gesture_log(rt: &Runtime, src: &str) -> Vec<String> {
+        rt.lua.load(src).exec().unwrap();
+        rt.dispatch();
+        rt.lua.load("local l = log; log = {}; return l").eval().unwrap()
+    }
+
+    #[test]
+    fn gestures_reach_the_gui_object_under_the_finger() {
+        let rt = gesture_client();
+        // (the docs' samples: an Active frame hears the gesture on an inner
+        // one that isn't, with the finger anywhere once it has begun)
+        assert_eq!(
+            gesture_log(&rt, r#"
+                back = make("Back", "Frame", true)
+                outer = make("Outer", "Frame", true)
+                inner = make("Inner", "Frame", false, outer)
+                touch(1, 10, 20, back, outer, inner)
+                gesture("LongPress", {10, 20}, "Begin")
+                move(1, 900, 20)
+                gesture("LongPress", {900, 20}, "Change")
+                lift(1, 900, 20)
+                gesture("LongPress", {900, 20}, "End")
+            "#),
+            ["Outer.TouchLongPress 10,20 Begin", "Outer.TouchLongPress 900,20 Change", "Outer.TouchLongPress 900,20 End"]
+        );
+        assert_eq!(
+            gesture_log(&rt, r#"
+                touch(2, 10, 20, outer, inner)
+                move(2, 30, 20)
+                gesture("Pan", {30, 20}, {20, 0}, {100, 5}, "Begin")
+                lift(2, 30, 20)
+                gesture("Pan", {30, 20}, {20, 0}, {0, 0}, "End")
+                gesture("Swipe", "Right", 1)
+                touch(3, 5, 6, outer)
+                lift(3, 5, 6)
+                gesture("Tap", {5, 6})
+            "#),
+            ["Outer.TouchPan 30,20 20,0 100,5 Begin", "Outer.TouchPan 30,20 20,0 0,0 End", "Outer.TouchSwipe Right 1", "Outer.TouchTap 5,6"]
+        );
+        // two fingers, the first on nothing (the simulator's mirrored one)
+        assert_eq!(
+            gesture_log(&rt, r#"
+                touch(4, 100, 100)
+                touch(5, 200, 100, outer)
+                gesture("Pinch", {100, 100, 200, 100}, 2, 3, "Begin")
+                gesture("Rotate", {100, 100, 200, 100}, 0.5, 4, "Begin")
+                lift(4, 100, 100)
+                lift(5, 200, 100)
+                gesture("Pinch", {200, 100}, 2, 0, "End")
+                gesture("Rotate", {100, 100, 200, 100}, 0.5, 0, "End")
+            "#),
+            [
+                "Outer.TouchPinch 100,100/200,100 2 3 Begin",
+                "Outer.TouchRotate 100,100/200,100 0.5 4 Begin",
+                "Outer.TouchPinch 200,100 2 0 End",
+                "Outer.TouchRotate 100,100/200,100 0.5 0 End",
+            ]
+        );
+    }
+
+    #[test]
+    fn gestures_follow_what_sinks_the_touch() {
+        let rt = gesture_client();
+        // a button under an Active frame is the one pressed; nothing Active
+        // hears nothing; a finger on the world isn't given to another's object
+        assert_eq!(
+            gesture_log(&rt, r#"
+                button = make("Button", "TextButton", true)
+                cover = make("Cover", "Frame", true)
+                plain = make("Plain", "Frame", false)
+                touch(1, 10, 10, button, cover)
+                lift(1, 10, 10)
+                gesture("Tap", {10, 10})
+                touch(2, 10, 10, plain)
+                lift(2, 10, 10)
+                gesture("Tap", {10, 10})
+                touch(3, 10, 10, button)
+                touch(4, 500, 300)
+                gesture("LongPress", {500, 300}, "Begin")
+                gesture("LongPress", {10, 10}, "Begin")
+                gesture("LongPress", {501, 300}, "Change")
+                lift(3, 10, 10)
+                gesture("LongPress", {10, 10}, "End")
+                lift(4, 501, 300)
+                gesture("LongPress", {501, 300}, "End")
+            "#),
+            ["Button.TouchTap 10,10", "Button.TouchLongPress 10,10 Begin", "Button.TouchLongPress 10,10 End"]
+        );
+    }
+
+    #[test]
+    fn a_scroller_taking_the_finger_ends_its_gestures() {
+        let rt = gesture_client();
+        let r = {
+            rt.lua.load(r#"row = make("Row", "TextButton", true) touch(7, 10, 10, row) gesture("LongPress", {10, 10}, "Begin")"#).exec().unwrap();
+            let w = world(&rt.lua).unwrap();
+            let d = w.d();
+            let row = d.dom.descendants().find(|i| i.name == "Row").unwrap().referent();
+            row
+        };
+        crate::gui::share().touch_taken.push((r, 7));
+        assert_eq!(
+            gesture_log(&rt, r#"
+                move(7, 10, 60)
+                gesture("LongPress", {10, 60}, "Change")
+                gesture("Pan", {10, 60}, {0, 50}, {0, 9}, "Begin")
+                lift(7, 10, 60)
+                gesture("LongPress", {10, 60}, "End")
+                gesture("Pan", {10, 60}, {0, 50}, {0, 0}, "End")
+                gesture("Swipe", "Down", 1)
+            "#),
+            ["Row.TouchLongPress 10,10 Begin", "Row.TouchLongPress 10,60 End"]
+        );
+    }
+
     #[test]
     fn touch_keycodes_drive_input_actions() {
         // Roblox's Input Action System player scripts (InputContexts.rbxp):

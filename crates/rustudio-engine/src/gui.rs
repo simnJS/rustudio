@@ -366,6 +366,11 @@ pub struct GuiShare {
     /// Mouse/touch drags of Draggable objects / UIDragDetectors for the scripts:
     /// (object, 0 begin / 1 move / 2 end, GUI x, y).
     pub drags: Vec<(Ref, u8, f32, f32)>,
+    /// Fingers whose touch stopped being the pressed object's: a
+    /// ScrollingFrame or UIPageLayout scrolls with it, or a Draggable object
+    /// / UIDragDetector follows it (what took it, touch id). Their gestures
+    /// end for GuiObjects (domains/gui_input.luau `gui_gesture`).
+    pub touch_taken: Vec<(Ref, u32)>,
     /// Automatic viewport detail. None uses the manual detail setting.
     pub blur_detail: Option<u8>,
     /// ParticleEmitter2D:Emit(n) / Clear() from the scripts (n = 0: clear).

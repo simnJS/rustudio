@@ -4115,6 +4115,14 @@ impl Gui {
         self.events.push(GuiEvent::Fire(t.r, "InputEnded", vec![GuiArg::Input { button: 1, began: false, x, y }]));
     }
 
+    /// Notes that finger `id` is `by`'s from now on (GuiShare::touch_taken).
+    fn take_touch(by: Ref, id: u32) {
+        let mut sh = super::share();
+        if !sh.touch_taken.contains(&(by, id)) {
+            sh.touch_taken.push((by, id));
+        }
+    }
+
     /// Real multi-touch input (simultaneous fingers on phones / tablets):
     /// each finger independently hit-tests GUI objects and fires Touch
     /// InputObjects + button/TextBox activation, returning `(touch_id, hit_gui)`.
@@ -4295,6 +4303,9 @@ impl Gui {
                                     mode,
                                 },
                             );
+                            if thumb_grab {
+                                Self::take_touch(sf.r, id);
+                            }
                         }
                     } else if drag_target.is_none() {
                         if let Some((host, pl, vertical)) = under.iter().rev().find_map(|h| {
@@ -4426,8 +4437,9 @@ impl Gui {
                     let mut dragging_now = false;
                     if let Some(&mut (d, start, ref mut moved)) = self.touch_dragging.get_mut(&id) {
                         dragging_now = true;
-                        if (p - start).length() > 8.0 {
+                        if (p - start).length() > 8.0 && !*moved {
                             *moved = true;
+                            Self::take_touch(d, id);
                         }
                         super::share().drags.push((d, 1, x, y));
                     }
@@ -4437,6 +4449,7 @@ impl Gui {
                     let mut scrolling_now = false;
                     if let Some(ts) = self.touch_scroll.get_mut(&id) {
                         scrolling_now = true;
+                        let was_dragging = ts.dragging;
                         let step = p - ts.last;
                         match ts.mode {
                             TouchScrollMode::ThumbY(ratio) => {
@@ -4488,6 +4501,9 @@ impl Gui {
                                     cancel_press = true;
                                 }
                             }
+                        }
+                        if ts.dragging && !was_dragging {
+                            Self::take_touch(ts.sf, id);
                         }
                         ts.last = p;
                     }
@@ -4631,13 +4647,6 @@ impl Gui {
                                     ));
                                     self.last_click = Some(pr);
                                 }
-                            }
-                            if release_on_pressed {
-                                self.events.push(GuiEvent::Fire(
-                                    pr,
-                                    "TouchTap",
-                                    vec![GuiArg::TouchPositions(vec![[x, y]])],
-                                ));
                             }
                         }
                     }
@@ -5089,8 +5098,11 @@ impl Gui {
                 }
             }
             if let (Some((d, start, drag_moved)), Some(p)) = (self.dragging.as_mut(), pointer) {
-                if (p - *start).length() > 6.0 {
+                if (p - *start).length() > 6.0 && !*drag_moved {
                     *drag_moved = true;
+                    if let Some(id) = self.touch_id {
+                        Self::take_touch(*d, id);
+                    }
                 }
                 let (x, y) = gui_xy(p);
                 super::share().drags.push((*d, 1, x, y));
@@ -5270,11 +5282,17 @@ impl Gui {
                             if canvas[1] > win[1] + 1.0 && in_vbar {
                                 let ratio = (canvas[1] / win[1].max(1.0)).clamp(1.0, 40.0);
                                 self.mouse_scroll_drag = Some((sf.r, false, ratio, p));
+                                if let Some(id) = self.touch_id {
+                                    Self::take_touch(sf.r, id);
+                                }
                                 started_scroll_drag = true;
                                 took = true;
                             } else if canvas[0] > win[0] + 1.0 && p.y >= max_y - hit_th {
                                 let ratio = (canvas[0] / win[0].max(1.0)).clamp(1.0, 40.0);
                                 self.mouse_scroll_drag = Some((sf.r, true, ratio, p));
+                                if let Some(id) = self.touch_id {
+                                    Self::take_touch(sf.r, id);
+                                }
                                 started_scroll_drag = true;
                                 took = true;
                             }
@@ -5541,6 +5559,9 @@ impl Gui {
                                         };
                                         let is_thumb = matches!(mode, TouchScrollMode::ThumbY(_) | TouchScrollMode::ThumbX(_));
                                         if is_thumb {
+                                            if let Some(id) = self.touch_id {
+                                                Self::take_touch(sf.r, id);
+                                            }
                                             if let Some((pr, _)) = self.pressed.take() {
                                                 super::share().pressed = None;
                                                 self.events.push(GuiEvent::GuiStateChanged(pr));
@@ -5602,6 +5623,9 @@ impl Gui {
                                                 let vert = total.y.abs() >= total.x.abs();
                                                 if (vert && can_y) || (!vert && can_x) {
                                                     ts.dragging = true;
+                                                    if let Some(id) = self.touch_id {
+                                                        Self::take_touch(ts.sf, id);
+                                                    }
                                                     let dx = if can_x { -total.x } else { 0.0 };
                                                     let dy = if can_y { -total.y } else { 0.0 };
                                                     self.events.push(GuiEvent::TouchScroll(ts.sf, [dx, dy]));
@@ -10270,6 +10294,7 @@ mod image_waiter_tests {
         assert!(!super::share().touch_dragging);
 
         let drags = std::mem::take(&mut super::share().drags);
+        assert!(super::share().touch_taken.contains(&(slot, 7)), "the dragged object took the finger's gestures");
         assert_eq!(
             drags,
             vec![
@@ -10300,6 +10325,9 @@ mod image_waiter_tests {
         let _ = gui.input_touches(&ctx, view, &[(8, 2, Pos2::new(150.0, 150.0))]);
         let tap_drags = std::mem::take(&mut super::share().drags);
         assert_eq!(tap_drags, vec![(slot, 0, 150.0, 150.0), (slot, 2, 150.0, 150.0)]);
+        // (so the recogniser's Tap reaches it as GuiObject.TouchTap: runtime_ext.rs
+        // `gestures_reach_the_gui_object_under_the_finger`)
+        assert!(!super::share().touch_taken.contains(&(slot, 8)), "a still finger's gestures stay the object's");
         assert!(
             gui.events
                 .iter()
@@ -10311,10 +10339,6 @@ mod image_waiter_tests {
                 .iter()
                 .any(|e| matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == slot)),
             "stationary tap on a Draggable GuiButton must fire Activated"
-        );
-        assert!(
-            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "TouchTap", _) if *r == slot)),
-            "stationary touch tap must still fire GuiObject.TouchTap"
         );
     }
 
@@ -11532,6 +11556,7 @@ mod image_waiter_tests {
             "cancelling child button press must emit Cancel InputEnded without corrupting touch to End: {:?}",
             gui.events
         );
+        assert!(super::share().touch_taken.contains(&(sf, 10_000)), "the scroller took the finger's gestures");
         gui.events.clear();
 
         // Frame 3: Continue dragging up 40px then release.
