@@ -710,6 +710,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
 pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
     let edit = crate::runtime::world(lua).is_ok_and(|w| w.mode == crate::runtime::RunMode::Edit);
     if !edit {
+        crate::runtime::stubs::step(lua);
         {
             let _s = rustudio_core::bench::scope("dstep_pages");
             pages::step(lua, dt)?;

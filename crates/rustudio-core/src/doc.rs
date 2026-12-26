@@ -408,6 +408,9 @@ pub fn studio_default(class: &str, name: &str) -> Option<Variant> {
         ("Lighting", "ClockTime") => Some(Variant::Float32(crate::mech::CLOCK_TIME)),
         ("Humanoid", "Health") => Some(Variant::Float32(100.0)),
         ("Sound", "Pitch") => Some(Variant::Float32(1.0)),
+        // On until a script turns it off (estimate: Roblox's docs give no default).
+        ("GuiService", "GuiNavigationEnabled") => Some(Variant::Bool(true)),
+        ("GuiService", "AutoSelectGuiEnabled") => Some(Variant::Bool(true)), // (the same estimate)
         ("TrussPart", "Style") => Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0))),
         (c, "BrickColor") if is_a(c, "BasePart") => Some(Variant::BrickColor(rbx_dom_weak::types::BrickColor::MediumStoneGrey)),
         // Studio's UICorner default; the reflection database has none, and
