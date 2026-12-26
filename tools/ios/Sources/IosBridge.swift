@@ -1511,6 +1511,7 @@ private final class RustudioIosBridge: NSObject {
     private var pendingInputEvents: [String] = []
     private var inputWakeCb: (@convention(c) () -> Void)?
     private var thermalCb: (@convention(c) (Int32, Bool) -> Void)?
+    private var exportCb: (@convention(c) (UnsafePointer<CChar>, Int32, UnsafePointer<CChar>?) -> Void)?
     private var lastMemoryWarning: Date?
     private var pendingMemoryWarningTrim: Bool = false
     private var pendingOpenPaths: [String] = []
@@ -1953,6 +1954,29 @@ private final class RustudioIosBridge: NSObject {
         let cb = inputWakeCb
         lock.unlock()
         cb?()
+    }
+
+    func setExportCallback(_ cb: (@convention(c) (UnsafePointer<CChar>, Int32, UnsafePointer<CChar>?) -> Void)?) {
+        lock.lock()
+        exportCb = cb
+        lock.unlock()
+    }
+
+    /// Removes an export's staging folder and tells the editor how the export
+    /// ended: only then is a place saved. The folder's name is the export's id.
+    private func finishExport(stageDir: URL, outcome: ExportOutcome, detail: String? = nil) {
+        try? FileManager.default.removeItem(at: stageDir)
+        lock.lock()
+        let cb = exportCb
+        lock.unlock()
+        guard let cb else { return }
+        stageDir.lastPathComponent.withCString { id in
+            if let detail {
+                detail.withCString { cb(id, outcome.rawValue, $0) }
+            } else {
+                cb(id, outcome.rawValue, nil)
+            }
+        }
     }
 
     func setThermalCallback(_ cb: (@convention(c) (Int32, Bool) -> Void)?) {
@@ -3325,7 +3349,7 @@ private final class RustudioIosBridge: NSObject {
 
     private func watchAndPresentExportPicker(stageDir: URL, expectedName: String) {
         let expectedStem = (expectedName as NSString).deletingPathExtension
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).async {
             let fm = FileManager.default
             let deadline = Date().addingTimeInterval(300.0)
             var prevSignature: String?
@@ -3387,10 +3411,6 @@ private final class RustudioIosBridge: NSObject {
                     if stablePolls >= 2 {
                         let urls = ready.map { $0.url }
                         DispatchQueue.main.async {
-                            guard let self else {
-                                try? FileManager.default.removeItem(at: stageDir)
-                                return
-                            }
                             self.presentExportPicker(urls: urls, stageDir: stageDir, attempt: 0)
                         }
                         return
@@ -3401,7 +3421,7 @@ private final class RustudioIosBridge: NSObject {
                 }
             }
 
-            try? fm.removeItem(at: stageDir)
+            self.finishExport(stageDir: stageDir, outcome: .nothingStaged)
         }
     }
 
@@ -3422,16 +3442,17 @@ private final class RustudioIosBridge: NSObject {
                     self?.presentExportPicker(urls: urls, stageDir: stageDir, attempt: attempt + 1)
                 }
             } else {
-                try? FileManager.default.removeItem(at: stageDir)
+                finishExport(stageDir: stageDir, outcome: .failed, detail: "the Files picker could not be opened")
             }
             return
         }
 
         let picker = UIDocumentPickerViewController(forExporting: urls, asCopy: true)
         picker.shouldShowFileExtensions = true
-        let coord = DocumentPickerCoordinator { [weak self] _ in
-            self?.activeExportPickerDelegate = nil
-            try? FileManager.default.removeItem(at: stageDir)
+        // UIKit hands back the copies' URLs once they are made, none on Cancel.
+        let coord = DocumentPickerCoordinator { copies in
+            self.activeExportPickerDelegate = nil
+            self.finishExport(stageDir: stageDir, outcome: copies.isEmpty ? .cancelled : .written)
         }
         self.activeExportPickerDelegate = coord
         picker.delegate = coord
@@ -3464,6 +3485,14 @@ private final class RustudioIosBridge: NSObject {
         }
         return out
     }
+}
+
+/// How a staged export ended: `ExportOutcome::from_native` (export_outcome.rs).
+private enum ExportOutcome: Int32 {
+    case written = 0
+    case cancelled = 1
+    case failed = 2
+    case nothingStaged = 3
 }
 
 private final class DocumentPickerCoordinator: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
@@ -3768,6 +3797,13 @@ public func rustudio_ios_set_objc_exception_cb(
     _ cb: (@convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>) -> Void)?
 ) {
     RustudioIosBridge.shared.setObjcExceptionCallback(cb)
+}
+
+@_cdecl("rustudio_ios_set_export_cb")
+public func rustudio_ios_set_export_cb(
+    _ cb: (@convention(c) (UnsafePointer<CChar>, Int32, UnsafePointer<CChar>?) -> Void)?
+) {
+    RustudioIosBridge.shared.setExportCallback(cb)
 }
 
 @_cdecl("rustudio_ios_set_thermal_cb")

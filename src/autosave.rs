@@ -306,6 +306,18 @@ impl AutoSaveState {
         self.last_error = None;
     }
 
+    /// Called when a phone confirms that the document as of `revision` is
+    /// written. The recovery copy goes like after any save, unless it holds
+    /// edits made since then: those are in no other file.
+    pub fn on_export_written(&mut self, doc_id: u64, revision: u64, edited_since: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if edited_since && (self.in_flight.is_some() || self.last_autosaved_rev.is_some_and(|r| r > revision)) {
+            return;
+        }
+        let _ = (revision, edited_since);
+        self.on_manual_save(doc_id);
+    }
+
     /// Called when the current document is cleanly replaced or closed
     /// (after saving or explicit user confirmation to discard).
     pub fn on_document_closed(&mut self) {
@@ -623,6 +635,15 @@ impl Editor {
         }
         self.autosave.pending_play_checkpoint = false;
         self.trigger_autosave_now();
+    }
+
+    /// A phone save waits for the system, and the app can be killed meanwhile:
+    /// have a recovery copy even if the first periodic one isn't due yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn autosave_before_export(&mut self) {
+        if self.needs_auto_recovery() {
+            self.trigger_autosave_now();
+        }
     }
 
     /// Triggers an immediate background Auto-Recovery snapshot of the open

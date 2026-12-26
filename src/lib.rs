@@ -126,6 +126,8 @@ mod device_play;
 mod mesh_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod export_progress;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))] // a browser downloads instead
+mod phone_export;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_ui;
