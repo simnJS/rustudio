@@ -2810,3 +2810,102 @@ fn toolbar_create_button_after_widget_yield_survives_reload_and_place_switch() {
         "plugin should rebind cleanly once in new place: {out2:#?}"
     );
 }
+
+/// Issue #194: what a scaling plugin (offset / the parent's box) reads in the
+/// edit DataModel, and that pressing it twice keeps the object where it was.
+#[test]
+fn scale_plugin_converts_offsets_once() {
+    temp_data();
+    let mut doc = Document::new_place();
+    let mut h = PluginHost::default();
+    h.load(source(
+        "Scale",
+        r#"
+        local function new(class, parent, props)
+            local i = Instance.new(class)
+            for k, v in props or {} do i[k] = v end
+            i.Parent = parent
+            return i
+        end
+        local at, size = UDim2.fromOffset(20, 30), UDim2.fromOffset(100, 60)
+        local screen = new("ScreenGui", game:GetService("StarterGui"))
+        local outer = new("Frame", screen, { Position = UDim2.fromOffset(40, 50), Size = UDim2.fromOffset(400, 300) })
+        local folder = new("Folder", screen)
+        local part = new("Part", workspace, { Size = Vector3.new(8, 4, 1), Anchored = true })
+        local fixed = new("SurfaceGui", part, { CanvasSize = Vector2.new(500, 250) })
+        local studs = new("SurfaceGui", part, { SizingMode = Enum.SurfaceGuiSizingMode.PixelsPerStud, PixelsPerStud = 50, Face = Enum.NormalId.Front })
+        local board = new("BillboardGui", part, { Size = UDim2.fromOffset(200, 100) })
+        local cases = {}
+        local function case(name, parent, w, hgt)
+            local o = new("Frame", parent, { Name = name, Position = at, Size = size })
+            table.insert(cases, { o = o, w = w, h = hgt })
+        end
+        case("InScreen", screen, 1000, 500)
+        case("InFolder", folder, 1000, 500)
+        case("InFrame", outer, 400, 300)
+        case("InFixedSurface", fixed, 500, 250)
+        case("InStudsSurface", studs, 400, 200)
+        case("InBillboard", board, 200, 100)
+        local S = game:GetService("Selection")
+        local function press(n)
+            for _, o in S:Get() do
+                local holder = o.Parent
+                while not holder:IsA("GuiBase2d") do holder = holder.Parent end
+                local p, was, from = holder.AbsoluteSize, o.AbsoluteSize, o.AbsolutePosition
+                o.Size = UDim2.fromScale(o.Size.X.Scale + o.Size.X.Offset / p.X, o.Size.Y.Scale + o.Size.Y.Offset / p.Y)
+                o.Position = UDim2.fromScale(o.Position.X.Scale + o.Position.X.Offset / p.X, o.Position.Y.Scale + o.Position.Y.Offset / p.Y)
+                -- (read back in the same callback: the new layout)
+                local same = (o.AbsoluteSize - was).Magnitude < 0.01 and (o.AbsolutePosition - from).Magnitude < 0.01
+                -- the other way such plugins size: the drawn box over the holder's
+                local again = o.AbsoluteSize / p
+                print(string.format("%s %d parent %g,%g box %g,%g scale %.3f,%.3f at %.3f,%.3f again %.3f,%.3f same %s", o.Name, n, p.X, p.Y,
+                    was.X, was.Y, o.Size.X.Scale, o.Size.Y.Scale, o.Position.X.Scale, o.Position.Y.Scale, again.X, again.Y, tostring(same)))
+            end
+        end
+        local tb = plugin:CreateToolbar("Tools")
+        local n = 0
+        tb:CreateButton("Scale", "", "", "Scale").Click:Connect(function()
+            if n == 0 then
+                local list = {}
+                for _, c in cases do table.insert(list, c.o) end
+                S:Set(list)
+            end
+            n += 1
+            local v = workspace.CurrentCamera.ViewportSize
+            print(string.format("view %g,%g screen %g,%g", v.X, v.Y, screen.AbsoluteSize.X, screen.AbsoluteSize.Y))
+            press(n)
+        end)
+        "#,
+    ))
+    .unwrap();
+    let view = |rt: &Runtime| {
+        rustudio_engine::runtime::world(&rt.lua).unwrap().input.view_size = [1000.0, 500.0];
+    };
+    h.tick_with_pre(&mut doc, 1.0 / 60.0, true, false, view);
+    h.tick_with_pre(&mut doc, 1.0 / 60.0, true, false, view);
+    for _ in 0..2 {
+        h.trigger(Trigger::parse("plugin-button:Tools/Scale").unwrap());
+        frames(&mut h, &mut doc, 2);
+    }
+    let out = lines(&mut h);
+    let mut want = Vec::new();
+    for n in 1..=2 {
+        want.push("view 1000,500 screen 1000,500".to_string());
+        for (name, w, hgt) in [
+            ("InScreen", 1000.0, 500.0),
+            ("InFolder", 1000.0, 500.0),
+            ("InFrame", 400.0, 300.0),
+            ("InFixedSurface", 500.0, 250.0),
+            ("InStudsSurface", 400.0, 200.0),
+            ("InBillboard", 200.0, 100.0),
+        ] {
+            let (sx, sy) = (100.0 / w, 60.0 / hgt);
+            want.push(format!(
+                "{name} {n} parent {w},{hgt} box 100,60 scale {sx:.3},{sy:.3} at {:.3},{:.3} again {sx:.3},{sy:.3} same true",
+                20.0 / w,
+                30.0 / hgt
+            ));
+        }
+    }
+    assert_eq!(out, want, "{out:#?}");
+}

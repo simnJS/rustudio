@@ -251,6 +251,7 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("SecondaryActivated", "GuiButton"),
     ("DragBegin", "GuiObject"),
     ("DragStopped", "GuiObject"),
+    // (gui_input.luau `gui_gesture`, from UserInputService's recogniser)
     ("TouchLongPress", "GuiObject"),
     ("TouchPan", "GuiObject"),
     ("TouchPinch", "GuiObject"),
@@ -2769,6 +2770,23 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 out.push(t)?;
             }
             Ok(out)
+        })?,
+    )?;
+    // Touch ids a scroller or a dragged object took since the last call.
+    g.set(
+        "touch_taken",
+        lua.create_function(|lua, ()| {
+            let w = world(lua)?;
+            let mut sh = crate::gui::share();
+            let mut mine = Vec::new();
+            sh.touch_taken.retain(|&(by, id)| {
+                let here = w.d().dom.get_by_ref(by).is_some();
+                if here {
+                    mine.push(id);
+                }
+                !here
+            });
+            Ok(mine)
         })?,
     )?;
     g.set(

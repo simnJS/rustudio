@@ -2217,6 +2217,22 @@ local function v2_list(flat)
     return out
 end
 local GESTURE = { Begin = "Begin", Change = "Change", End = "End" }
+-- A gesture for UserInputService, then for the GuiObject it is on
+-- (domains/gui_input.luau).
+local function fire_gesture(uis, event, gpe, positions, state, ...)
+    local args = table.pack(...)
+    if state then
+        args.n += 1
+        args[args.n] = Enum.UserInputState[GESTURE[state]]
+    end
+    args[args.n + 1] = gpe
+    if positions then
+        fire(uis, event, positions, table.unpack(args, 1, args.n + 1))
+    else
+        fire(uis, event, table.unpack(args, 1, args.n + 1))
+    end
+    if __rs_gui_gesture then __rs_gui_gesture(event, positions, state, ...) end
+end
 -- kind: Began / Moved / Ended (a finger), or a gesture: Tap, LongPress, Pan,
 -- Swipe, Pinch, Rotate (Roblox's UserInputService signatures).
 function __rs_touch_event(kind, id, x, y, dx, dy, gpe, a, b, c, d)
@@ -2235,18 +2251,18 @@ function __rs_touch_event(kind, id, x, y, dx, dy, gpe, a, b, c, d)
         if kind == "Ended" then table.insert(touch_done, id) end
     elseif kind == "Tap" then
         local positions = v2_list(a)
-        fire(uis, "TouchTap", positions, gpe)
+        fire_gesture(uis, "TouchTap", gpe, positions)
         if positions[1] then fire(uis, "TouchTapInWorld", positions[1], gpe) end
     elseif kind == "LongPress" then
-        fire(uis, "TouchLongPress", v2_list(a), Enum.UserInputState[GESTURE[b]], gpe)
+        fire_gesture(uis, "TouchLongPress", gpe, v2_list(a), b)
     elseif kind == "Pan" then
-        fire(uis, "TouchPan", v2_list(a), Vector2.new(b[1], b[2]), Vector2.new(c[1], c[2]), Enum.UserInputState[GESTURE[d]], gpe)
+        fire_gesture(uis, "TouchPan", gpe, v2_list(a), d, Vector2.new(b[1], b[2]), Vector2.new(c[1], c[2]))
     elseif kind == "Swipe" then
-        fire(uis, "TouchSwipe", Enum.SwipeDirection[a], b, gpe)
+        fire_gesture(uis, "TouchSwipe", gpe, nil, nil, Enum.SwipeDirection[a], b)
     elseif kind == "Pinch" then
-        fire(uis, "TouchPinch", v2_list(a), b, c, Enum.UserInputState[GESTURE[d]], gpe)
+        fire_gesture(uis, "TouchPinch", gpe, v2_list(a), d, b, c)
     elseif kind == "Rotate" then
-        fire(uis, "TouchRotate", v2_list(a), b, c, Enum.UserInputState[GESTURE[d]], gpe)
+        fire_gesture(uis, "TouchRotate", gpe, v2_list(a), d, b, c)
     end
 end
 -- (a lifted finger's object goes once the frame's GUI events had it)
