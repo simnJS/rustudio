@@ -4524,7 +4524,7 @@ impl Document {
     pub fn save_to(&mut self, path: &Path) -> Result<(), String> {
         let (kind, xml) = Self::kind_for(path).ok_or("save as .rbxl, .rbxlx, .rbxm or .rbxmx")?;
         let bytes = self.encode_all(xml)?;
-        std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::replace_file::replace_file(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         self.kind = kind;
         self.path = Some(path.to_path_buf());
         self.title = path
@@ -4541,7 +4541,7 @@ impl Document {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("rbxmx"));
         let bytes = self.encode_local(&self.top_level(refs), xml)?;
-        std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+        crate::replace_file::replace_file(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub fn dirty(&self) -> bool {
@@ -6050,6 +6050,25 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A save that stops half-way (full disk, crash) must not cost the place:
+    /// the old file is never cut or written over.
+    #[cfg(unix)]
+    #[test]
+    fn saving_never_writes_over_the_old_file() {
+        use std::io::Read;
+        let path = std::env::temp_dir().join(format!("rustudio-save-whole-{}.rbxl", std::process::id()));
+        std::fs::write(&path, b"the whole old place").unwrap();
+        let mut old = std::fs::File::open(&path).unwrap();
+        let mut doc = Document::new_place();
+        doc.save_to(&path).unwrap();
+        let mut kept = Vec::new();
+        old.read_to_end(&mut kept).unwrap();
+        let saved = Document::open(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(kept, b"the whole old place");
+        assert!(saved.unwrap().workspace().is_some());
+    }
 
     #[test]
     fn part_size_limits_apply_to_edits_live_writes_and_history() {
