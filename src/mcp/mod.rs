@@ -9,7 +9,7 @@
 //! - **Tools** (tools.rs, exec.rs): the place tree, properties, scripts,
 //!   Luau with return values in the edit / server / client DataModels,
 //!   projects and models applied, plugins loaded at runtime, Play / Stop and
-//!   input, screenshots, Output with a cursor, place files, Team Create
+//!   input, screenshots and recordings, Output with a cursor, place files, Team Create
 //!   status / drafts / waiting.
 //! - **Safety**: localhost only, the token, tool groups the person turns
 //!   on in the panel (live Team Create writes off by default), optional
@@ -38,6 +38,7 @@ mod monetization;
 pub mod native_relay;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_apply;
+mod record;
 pub mod server;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sessions;
@@ -281,6 +282,8 @@ pub(crate) enum Op {
     /// on screen, saved once two frames are drawn after `after`.
     #[cfg(not(target_arch = "wasm32"))]
     ShotPath { poses: Vec<(glam::Vec3, glam::Vec3)>, dir: PathBuf, next: usize, after: u64 },
+    /// `record_view`: pictures of the 3D view over time.
+    Record(Box<record::Recording>),
     Play { want: bool },
     Input { until: f32 },
     /// A place opening (live: a Team Create join).
