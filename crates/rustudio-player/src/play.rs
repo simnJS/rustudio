@@ -6092,10 +6092,11 @@ impl Game {
         self.swap_client(prev_active);
     }
 
-    /// Where characters appear: the capsule centre above the first enabled
-    /// SpawnLocation, the yaw they face there (the spawn's own rotation about
-    /// Y), and the SpawnLocation's ForceField `Duration` in seconds (default 10,
-    /// or 0 when spawning without a SpawnLocation).
+    /// Where characters appear: the capsule centre above the player's
+    /// RespawnLocation, or else above the first enabled SpawnLocation, the yaw
+    /// they face there (the spawn's own rotation about Y), and the
+    /// SpawnLocation's ForceField `Duration` in seconds (default 10, or 0 when
+    /// spawning without a SpawnLocation).
     fn character_spawn_point(&self) -> (Vec3, f32, f32) {
         // Test Here: where the camera was when the test started.
         if let Some(p) = self.play_here {
@@ -6114,45 +6115,64 @@ impl Game {
                     || d.prop(s, "TeamColor").as_ref() == Some(c)
             }
         };
+        // The top of a spawn, the yaw it gives, its ForceField Duration and its right.
+        let spot = |s: Ref| -> Option<(Vec3, f32, f32, Vec3)> {
+            let xf = rustudio_render::scene::xform_of(d, s)?;
+            let size = rustudio_render::scene::vec3_of(d.prop(s, "Size")).unwrap_or(Vec3::ONE);
+            let top = xf.pos + Vec3::Y * (size.y * 0.5);
+            // rot_y(yaw) * -Z = (-sin yaw, 0, -cos yaw).
+            let look = xf.rot * Vec3::NEG_Z;
+            let yaw = if look.x.abs() + look.z.abs() > 1e-4 {
+                (-look.x).atan2(-look.z)
+            } else {
+                0.0
+            };
+            let duration = match d.prop(s, "Duration") {
+                Some(Variant::Int32(v)) => v as f32,
+                Some(Variant::Int64(v)) => v as f32,
+                Some(Variant::Float32(v)) => v,
+                Some(Variant::Float64(v)) => v as f32,
+                _ => 10.0,
+            }
+            .max(0.0);
+            Some((top, yaw, duration, xf.rot * Vec3::X))
+        };
         let (active_idx, client_count) = self
             .play
             .as_ref()
             .map(|p| (p.active_client, p.client_count))
             .unwrap_or((0, 1));
         if let Some(ws) = d.workspace() {
+            // Player.RespawnLocation goes first when it is in the Workspace and
+            // Neutral or of the player's TeamColor (Roblox's docs for it), and
+            // Enabled (the docs for SpawnLocation.Enabled: no one spawns from a
+            // disabled one). Any other is passed over for the usual choice.
+            // Players who share one all get its middle (an estimate): a
+            // checkpoint can be too small to spread them out on.
+            let own = player.and_then(|p| match d.prop(p, "RespawnLocation") {
+                Some(Variant::Ref(s)) => Some((p, s)),
+                _ => None,
+            });
+            let color = |r: Ref, class: &str| {
+                d.prop(r, "TeamColor").or_else(|| rustudio_core::doc::class_default(class, "TeamColor"))
+            };
+            let spawn = own.filter(|&(p, s)| {
+                d.dom.get_by_ref(s).is_some_and(|i| i.class == "SpawnLocation")
+                    && d.is_ancestor(ws, s)
+                    && !matches!(d.prop(s, "Enabled"), Some(Variant::Bool(false)))
+                    && (!matches!(d.prop(s, "Neutral"), Some(Variant::Bool(false)))
+                        || color(s, "SpawnLocation") == color(p, "Player"))
+            });
+            if let Some((top, yaw, duration, _)) = spawn.and_then(|(_, s)| spot(s)) {
+                return (top, yaw, duration);
+            }
             let mut spawns: Vec<(Vec3, f32, f32, Vec3)> = Vec::new();
             for i in d.dom.descendants_of(ws) {
                 if i.class == "SpawnLocation"
                     && !matches!(d.prop(i.referent(), "Enabled"), Some(Variant::Bool(false)))
                     && fits(i.referent())
                 {
-                    if let Some(xf) = rustudio_render::scene::xform_of(d, i.referent()) {
-                        let size = rustudio_render::scene::vec3_of(d.prop(i.referent(), "Size"))
-                            .unwrap_or(Vec3::ONE);
-                        let top = xf.pos + Vec3::Y * (size.y * 0.5);
-                        // rot_y(yaw) * -Z = (-sin yaw, 0, -cos yaw).
-                        let look = xf.rot * Vec3::NEG_Z;
-                        let yaw = if look.x.abs() + look.z.abs() > 1e-4 {
-                            (-look.x).atan2(-look.z)
-                        } else {
-                            0.0
-                        };
-                        let duration = match d.prop(i.referent(), "Duration") {
-                            Some(Variant::Int32(v)) => v as f32,
-                            Some(Variant::Int64(v)) => v as f32,
-                            Some(Variant::Float32(v)) => v,
-                            Some(Variant::Float64(v)) => v as f32,
-                            _ => 10.0,
-                        }
-                        .max(0.0);
-                        let right = xf.rot * Vec3::X;
-                        spawns.push((
-                            top,
-                            yaw,
-                            duration,
-                            right,
-                        ));
-                    }
+                    spawns.extend(spot(i.referent()));
                 }
             }
             if !spawns.is_empty() {
@@ -14423,6 +14443,79 @@ mod client_start_order_tests {
             "#),
             None
         );
+    }
+
+    /// A respawn goes to Player.RespawnLocation, set on the server, when it can
+    /// be used; otherwise to the usual spawn. (Conditions: Roblox's docs for
+    /// Player.RespawnLocation and SpawnLocation.Enabled.)
+    #[test]
+    fn a_player_respawns_at_its_respawn_location() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        tick(&mut game, 30);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local first = workspace:FindFirstChildOfClass("SpawnLocation")
+                first.Duration = 0
+                local function spawn(name, x)
+                    local s = Instance.new("SpawnLocation")
+                    s.Name, s.Anchored, s.Size = name, true, Vector3.new(6, 2, 6)
+                    s.CFrame = CFrame.new(x, 40, 0) * CFrame.Angles(0, math.rad(90), 0)
+                    s.Duration = 7
+                    -- after `first`, so the usual choice stays `first`
+                    s.Parent = workspace
+                    return s
+                end
+                _G.first, _G.check = first, spawn("Check", 200)
+                _G.player = game:GetService("Players"):GetPlayers()[1]
+                local red = Instance.new("Team")
+                red.TeamColor, red.AutoAssignable = BrickColor.new("Bright red"), false
+                red.Parent = game:GetService("Teams")
+                _G.red = red
+            "#),
+            None
+        );
+        // Whether the character then stands at Check, or at the usual spawn.
+        let mut case = |name: &str, side: Side, setup: &str, at_check: bool| {
+            assert_eq!(game.run_luau(side, setup), None, "{name}");
+            tick(&mut game, 5);
+            let load = "_G.before = _G.player.Character _G.player:LoadCharacter()";
+            assert_eq!(game.run_luau(Side::Server, load), None, "{name}");
+            // (the character comes with a later frame)
+            tick(&mut game, 5);
+            let check = format!(
+                r#"
+                    assert(_G.player.Character ~= _G.before, "no new character")
+                    local spawn = {at_check} and _G.check or _G.first
+                    local root = _G.player.Character.HumanoidRootPart
+                    local at = root.Position - (spawn.Position + Vector3.yAxis * spawn.Size.Y / 2)
+                    assert(Vector3.new(at.X, 0, at.Z).Magnitude < 0.1, `at {{root.Position}}`)
+                    _G.height = _G.height or at.Y
+                    assert(at.Y > 2 and math.abs(at.Y - _G.height) < 0.1, `{{at.Y}} above it, not {{_G.height}}`)
+                    local facing = root.CFrame.LookVector:Dot(spawn.CFrame.LookVector)
+                    assert(facing > 0.99, `facing {{root.CFrame.LookVector}}`)
+                    local field = _G.player.Character:FindFirstChildOfClass("ForceField")
+                    assert((field ~= nil) == {at_check}, `ForceField {{field}}`)
+                "#
+            );
+            assert_eq!(game.run_luau(Side::Server, &check), None, "{name}");
+        };
+        const SET: &str = "_G.player.RespawnLocation = _G.check";
+        case("set by nobody", Side::Server, "", false);
+        // A LocalScript's write to a property stays on its client.
+        let local = "game.Players.LocalPlayer.RespawnLocation = workspace:WaitForChild('Check')";
+        case("set by a client", Side::Client, local, false);
+        case("set by the server", Side::Server, SET, true);
+        case("disabled", Side::Server, "_G.check.Enabled = false", false);
+        case("enabled again", Side::Server, "_G.check.Enabled = true", true);
+        case("out of the Workspace", Side::Server, "_G.check.Parent = game.ServerStorage", false);
+        case("deeper in the Workspace", Side::Server, "_G.check.Parent = Instance.new('Folder', workspace)", true);
+        case("another team's", Side::Server, "_G.check.TeamColor = _G.red.TeamColor _G.check.Neutral = false", false);
+        case("its own team's", Side::Server, "_G.player.Team = _G.red", true);
+        case("neutral, for a team player", Side::Server, "_G.check.TeamColor = BrickColor.Blue() _G.check.Neutral = true", true);
+        case("cleared", Side::Server, "_G.player.RespawnLocation = nil", false);
+        case("destroyed", Side::Server, "_G.player.RespawnLocation = _G.check _G.check:Destroy()", false);
+        game.stop_play(&mut ());
     }
 
     #[test]
