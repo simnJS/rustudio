@@ -6586,6 +6586,10 @@ impl Gui {
                 _ => h.button || h.textbox,
             }
         };
+        // GuiService.GuiNavigationEnabled off: no default navigation of the
+        // game's GUI (Roblox's docs). What a script selected can still be
+        // activated or left (estimate); the core menu is not the game's.
+        let game_nav = boolp(doc, gs, "GuiNavigationEnabled", true);
         if toggle_nav {
             let mut sh = super::share();
             if !sh.ui_nav_toggle_disabled {
@@ -6604,7 +6608,7 @@ impl Gui {
                     sh.selection_visible = false;
                     drop(sh);
                     self.events.push(GuiEvent::Select(None));
-                } else {
+                } else if game_nav {
                     let found = self.hit_iter().find(|h| is_selectable(h)).map(|h| h.r);
                     if let Some(hr) = found {
                         sh.selection_visible = true;
@@ -6654,6 +6658,9 @@ impl Gui {
             }
         }
         let Some((dx, dy, prop)) = dir else { return };
+        if !is_core && !game_nav {
+            return;
+        }
         super::share().selection_visible = true;
         let emit_select = |events: &mut Vec<GuiEvent>, target: Ref| {
             if is_core {
@@ -10804,6 +10811,54 @@ mod image_waiter_tests {
             core: false,
             surface: false,
         }
+    }
+
+    /// What one navigation step selects in a game with two buttons, `a` above
+    /// `b`: `Some(name)`, or None when it changes nothing. `selected`: `a` is
+    /// the SelectedObject. `off`: this GuiService property is false.
+    fn navigated(off: Option<&str>, selected: bool, dir: bool, toggle: bool) -> Option<&'static str> {
+        let _own = crate::gui::own_share();
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let gs = doc.insert(root, InstanceBuilder::new("GuiService"));
+        let pg = doc.insert(root, InstanceBuilder::new("ScreenGui"));
+        let a = doc.insert(pg, InstanceBuilder::new("TextButton").with_name("a"));
+        let b = doc.insert(pg, InstanceBuilder::new("TextButton").with_name("b"));
+        doc.set_prop_live(a, rbx_dom_weak::ustr("NextSelectionDown"), Variant::Ref(b));
+        if selected {
+            doc.set_prop_live(gs, rbx_dom_weak::ustr("SelectedObject"), Variant::Ref(a));
+        }
+        if let Some(name) = off {
+            doc.set_prop_live(gs, rbx_dom_weak::ustr(name), Variant::Bool(false));
+        }
+        {
+            let mut sh = super::share();
+            sh.core_menu_open = false;
+            sh.ui_nav_toggle_disabled = false;
+        }
+        let mut gui = Gui::default();
+        gui.hits.push(make_button_hit(a, Pos2::new(0.0, 0.0), Pos2::new(50.0, 20.0)));
+        gui.hits.push(make_button_hit(b, Pos2::new(0.0, 30.0), Pos2::new(50.0, 50.0)));
+        gui.navigate_gamepad(&doc, dir.then_some((0.0, 1.0, "NextSelectionDown")), false, false, toggle);
+        gui.events.iter().find_map(|e| match e {
+            GuiEvent::Select(Some(r)) => Some(if *r == a { "a" } else { "b" }),
+            GuiEvent::Select(None) => Some("nothing"),
+            _ => None,
+        })
+    }
+
+    /// GuiService.GuiNavigationEnabled off: neither the D-pad nor the Select
+    /// button moves the selection into or through the game's GUI.
+    #[test]
+    fn gui_navigation_enabled_stops_the_default_navigation() {
+        let off = Some("GuiNavigationEnabled");
+        assert_eq!(navigated(None, true, true, false), Some("b"), "the D-pad moves on");
+        assert_eq!(navigated(None, false, false, true), Some("a"), "Select starts it");
+        assert_eq!(navigated(off, true, true, false), None);
+        assert_eq!(navigated(off, false, false, true), None);
+        // What a script selected can still be left.
+        assert_eq!(navigated(off, true, false, true), Some("nothing"));
+        assert_eq!(rustudio_core::doc::class_default("GuiService", "GuiNavigationEnabled"), Some(Variant::Bool(true)));
     }
 
     /// A button on a SurfaceGui takes a click but not mouse movement; one on a
