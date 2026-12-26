@@ -1,0 +1,49 @@
+name: rt
+on: {push: {branches: [ci/rt]}}
+permissions: {contents: read}
+env: {CARGO_INCREMENTAL: 0, CARGO_PROFILE_DEV_DEBUG: 0}
+jobs:
+  t:
+    name: ${{ matrix.n }}
+    strategy: {fail-fast: false, matrix: {include: [{"n": "1 cargo clippy --locked -p rustudio-core -p rustudio-render -p rustudio-physics -p rustudio-", "c": "cargo clippy --locked -p rustudio-core -p rustudio-render -p rustudio-physics -p rustudio-engine --lib -- --cap-lints warn", "k": "3335dac989"}]}}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.101.0
+        with: {components: clippy}
+      - if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: |
+          # The package servers sometimes hang: stop, and try again.
+          apt() { for i in 1 2 3 4; do sudo timeout -k 5 130 apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o DPkg::Lock::Timeout=60 "$@" >/dev/null && return; sudo dpkg --configure -a; done; return 1; }
+          apt update -q && apt install -yq pkg-config libasound2-dev libudev-dev clang lld fonts-noto-cjk xvfb mesa-vulkan-drivers libgl1-mesa-dri libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
+          nohup Xvfb :99 -screen 0 1600x1000x24 >/dev/null 2>&1 &
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+      - id: c
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rt-ubuntu-latest-${{ matrix.k }}-${{ hashFiles('Cargo.lock') }}-4e3471f38f54
+          restore-keys: |
+            rt-ubuntu-latest-${{ matrix.k }}-${{ hashFiles('Cargo.lock') }}-
+            rt-ubuntu-latest-${{ matrix.k }}-
+      # The same vendor/ was built in this cache: a checkout's new file times must not rebuild it.
+      - if: steps.c.outputs.cache-hit == 'true'
+        run: find vendor -type f -exec touch -d 2020-01-01 {} +
+      - run: ${{ matrix.c }}
+      - if: always() && steps.c.outputs.cache-hit != 'true'
+        run: rm -rf target/*/incremental && find target -name '*rustudio*' -prune -exec rm -rf {} +
+      - if: always() && steps.c.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: rt-ubuntu-latest-${{ matrix.k }}-${{ hashFiles('Cargo.lock') }}-4e3471f38f54
