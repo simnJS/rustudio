@@ -2278,8 +2278,31 @@ impl Physics {
         Some(self.world.bodies.get(h.body)?.mass())
     }
 
+    /// Turns a body shown part-way along its last solve, and that solve with
+    /// it, so the pose shown is the turned one. False: it is shown as it is.
+    fn turn_mid_solve(&mut self, model: Ref, turn: Mat3) -> bool {
+        let Some(h) = self.hums.by_model.get_mut(&model).filter(|h| !h.remote_owned) else { return false };
+        let (Some(b), Some(sv)) = (self.world.bodies.get_mut(h.body), self.studio.as_mut()) else { return false };
+        let mut xf = xform(b.position());
+        if sv.shown_pose(h.body, xf.pos, glam::Quat::from_mat3(&xf.rot).normalize()).is_none() {
+            return false;
+        }
+        xf.rot = turn * xf.rot;
+        b.set_position(pose(&xf), true);
+        h.shown = None;
+        sv.turn_span(h.body, glam::Quat::from_mat3(&turn).normalize());
+        true
+    }
+
     /// A script moved the root (PivotTo, CFrame): the body goes there,
     /// keeping its velocity (Roblox moves the assembly).
+    ///
+    /// A write at the position scripts read is a turn: a script that turns
+    /// the character each RenderStepped (a shift lock). Between two solves that
+    /// position is only part-way along the last one (`humanoid_root_shown`),
+    /// and a body put back there loses the rest of the solve each time.
+    /// Measured with such a script and a turning camera, WalkSpeed 16, on
+    /// a 100 Hz display: 12 to 13 studs/s. So it turns where it is.
     pub fn teleport_humanoid(&mut self, model: Ref, root: &Xform) {
         // (loose limbs go along, each as it lies)
         if let Some(art) = self.hums.articulated.get(&model) {
@@ -2293,6 +2316,11 @@ impl Physics {
                 }
             }
             return;
+        }
+        if let Some((shown, _, _)) = self.humanoid_root_shown(model) {
+            if (root.pos - shown.pos).length() <= 1e-4 && self.turn_mid_solve(model, root.rot * shown.rot.transpose()) {
+                return;
+            }
         }
         let Some(h) = self.hums.by_model.get_mut(&model) else { return };
         h.shown = None;
