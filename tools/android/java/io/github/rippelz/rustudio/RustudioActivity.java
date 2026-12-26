@@ -86,6 +86,10 @@ public class RustudioActivity extends NativeActivity {
     private static final int REQ_FILE_DIALOG = 41001;
     private static final int REQ_FOLDER_DIALOG = 41002;
     private static final int REQ_SAVE_DIALOG = 41003;
+    // How a staged export ended: ExportOutcome::from_native (export_outcome.rs).
+    private static final int EXPORT_WRITTEN = 0;
+    private static final int EXPORT_FAILED = 2;
+    private static final int EXPORT_NOTHING_STAGED = 3;
     private static final String ACTION_INSTALL_STATUS = "io.github.rippelz.rustudio.ACTION_INSTALL_STATUS";
 
     private final AtomicBoolean lowMemoryFlag = new AtomicBoolean(false);
@@ -171,6 +175,7 @@ public class RustudioActivity extends NativeActivity {
     static native void nativeInputBlurred();
     static native void nativeImeEventsDirty();
     static native void nativePendingOpenDirty();
+    static native void nativeExportOutcome(String id, int outcome, String detail);
     static native void nativeHardwareKeyboardChanged(boolean active);
     static native void nativeLowMemory();
     static native void nativeHasClipboardText(boolean hasText);
@@ -325,6 +330,20 @@ public class RustudioActivity extends NativeActivity {
         try {
             nativePendingOpenDirty();
         } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    /** Tells the editor how the export staged in folder {@code id} ended: only then is a place saved. */
+    private void reportExportOutcome(String id, int outcome, String detail) {
+        if (nativeLibLoaded) {
+            try {
+                nativeExportOutcome(id, outcome, detail);
+                return;
+            } catch (UnsatisfiedLinkError ignored) {
+            }
+        }
+        if (outcome == EXPORT_FAILED) {
+            showToast("Save to File failed: " + detail);
         }
     }
 
@@ -2152,7 +2171,19 @@ public class RustudioActivity extends NativeActivity {
             final String expectedStem = chosenName.indexOf('.') > 0
                 ? chosenName.substring(0, chosenName.lastIndexOf('.'))
                 : chosenName;
-            Thread flusher = new Thread(() -> flushStagedExportToUri(stageDir, staged, expectedStem, saveUri), "saf-export-flush");
+            Thread flusher = new Thread(() -> {
+                int outcome = EXPORT_FAILED;
+                String detail = null;
+                try {
+                    outcome = flushStagedExportToUri(stageDir, staged, expectedStem, saveUri)
+                        ? EXPORT_WRITTEN
+                        : EXPORT_NOTHING_STAGED;
+                } catch (Throwable t) {
+                    Log.e(TAG, "Failed to flush staged export to SAF URI " + saveUri, t);
+                    detail = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+                }
+                reportExportOutcome(stageDir.getName(), outcome, detail);
+            }, "saf-export-flush");
             flusher.setDaemon(true);
             flusher.start();
             finishFileDialog(staged.getAbsolutePath());
@@ -2274,7 +2305,26 @@ public class RustudioActivity extends NativeActivity {
         throw new IOException("ContentResolver returned null OutputStream for " + dstUri);
     }
 
-    private void flushStagedExportToUri(File stageDir, File primary, String expectedStem, Uri dstUri) {
+    /** Deletes the document the picker created, but never one that has content: it may be an older save. */
+    private void deleteIfEmpty(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, new String[] { OpenableColumns.SIZE }, null, null, null)) {
+            if (c == null || !c.moveToFirst() || c.isNull(0) || c.getLong(0) != 0L) {
+                return;
+            }
+            DocumentsContract.deleteDocument(getContentResolver(), uri);
+        } catch (Exception e) {
+            Log.w(TAG, "Could not remove the empty document " + uri, e);
+        }
+    }
+
+    /**
+     * Waits for the editor to finish the staged file, then copies it to {@code dstUri}.
+     *
+     * @return true once the whole file is written, false if no complete file ever appeared
+     * @throws IOException if the copy failed
+     */
+    private boolean flushStagedExportToUri(File stageDir, File primary, String expectedStem, Uri dstUri)
+            throws IOException {
         long deadline = System.currentTimeMillis() + 300_000L;
         File ready = null;
         long prevLen = -1L;
@@ -2285,7 +2335,7 @@ public class RustudioActivity extends NativeActivity {
                 Thread.sleep(150L);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                return;
+                throw new IOException("interrupted", e);
             }
             File[] files = stageDir.listFiles();
             if (files == null || files.length == 0) {
@@ -2343,7 +2393,8 @@ public class RustudioActivity extends NativeActivity {
             if (remaining == null || remaining.length == 0) {
                 stageDir.delete();
             }
-            return;
+            deleteIfEmpty(dstUri);
+            return false;
         }
 
         final long expectedBytes = ready.length();
@@ -2380,26 +2431,12 @@ public class RustudioActivity extends NativeActivity {
             if (remaining == null || remaining.length == 0) {
                 stageDir.delete();
             }
-        } catch (IOException e) {
-            Log.e(TAG, "IOException flushing staged export to SAF URI " + dstUri, e);
+            return true;
+        } catch (IOException | RuntimeException e) {
             if (copiedBytes == 0L) {
-                try {
-                    DocumentsContract.deleteDocument(getContentResolver(), dstUri);
-                } catch (Exception ignored) {
-                }
+                deleteIfEmpty(dstUri);
             }
-            String detail = e.getMessage() != null ? e.getMessage() : "I/O error";
-            showToast("Save to File failed: " + detail);
-        } catch (Exception e) {
-            Log.e(TAG, "Failed to flush staged export to SAF URI " + dstUri, e);
-            if (copiedBytes == 0L) {
-                try {
-                    DocumentsContract.deleteDocument(getContentResolver(), dstUri);
-                } catch (Exception ignored) {
-                }
-            }
-            String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-            showToast("Save to File failed: " + detail);
+            throw e;
         }
     }
 

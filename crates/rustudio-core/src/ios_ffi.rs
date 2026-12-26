@@ -64,6 +64,7 @@ unsafe extern "C" {
     fn rustudio_ios_set_objc_exception_cb(
         cb: Option<extern "C" fn(*const c_char, *const c_char, *const c_char)>,
     );
+    fn rustudio_ios_set_export_cb(cb: Option<extern "C" fn(*const c_char, i32, *const c_char)>);
     fn rustudio_ios_set_thermal_cb(cb: Option<extern "C" fn(i32, bool)>);
     fn rustudio_ios_thermal_state() -> i32;
     fn rustudio_ios_low_power_mode() -> bool;
@@ -285,6 +286,20 @@ pub fn set_input_wake_callback(cb: impl Fn() + Send + Sync + 'static) {
         *guard = Some(Box::new(cb));
     }
     unsafe { rustudio_ios_set_input_wake_cb(Some(ios_input_wake_trampoline)) };
+}
+
+extern "C" fn ios_export_trampoline(id: *const c_char, code: i32, detail: *const c_char) {
+    // SAFETY: Swift passes NUL-terminated strings that live for this call.
+    let text = |p: *const c_char| (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned());
+    if let Some(id) = text(id) {
+        crate::export_outcome::report(id, crate::export_outcome::ExportOutcome::from_native(code, text(detail)));
+    }
+}
+
+/// Lets `IosBridge.swift` report how each staged export ended (see
+/// [`crate::export_outcome`]).
+pub fn watch_exports() {
+    unsafe { rustudio_ios_set_export_cb(Some(ios_export_trampoline)) };
 }
 
 /// Registers a callback invoked by `IosBridge.swift`'s `NSSetUncaughtExceptionHandler`

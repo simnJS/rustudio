@@ -427,6 +427,23 @@ pub fn on_pending_open_dirty() {
     HAS_PENDING_OPEN.store(true, Ordering::Release);
 }
 
+/// Called from `RustudioActivity` via JNI when the copy of a staged export to
+/// the place the person chose ends (see [`crate::export_outcome`]).
+///
+/// # Safety
+/// `env` must be the calling thread's `JNIEnv`, and `id` and `detail` its local
+/// `jstring` references (or null).
+pub unsafe fn on_export_outcome(env: *mut c_void, id: *mut c_void, code: i32, detail: *mut c_void) {
+    if env.is_null() {
+        return;
+    }
+    let env = env as *mut JNIEnv;
+    let (id, detail) = unsafe { (take_jstring(env, id as jstring), take_jstring(env, detail as jstring)) };
+    if let Some(id) = id {
+        crate::export_outcome::report(id, crate::export_outcome::ExportOutcome::from_native(code, detail));
+    }
+}
+
 /// Called from `RustudioActivity` via JNI when hardware keyboard state changes.
 pub fn on_hardware_keyboard_changed(active: bool) {
     HAS_HARDWARE_KEYBOARD.store(active, Ordering::Relaxed);

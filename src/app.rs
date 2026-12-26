@@ -452,6 +452,10 @@ pub struct Editor {
     /// Deferred action waiting for an async save (Roblox upload or Save As dialog)
     /// triggered from `confirm_discard`.
     pub confirm_saving: Option<PendingAfterSave>,
+    /// Saves on a phone that the system hasn't confirmed yet (src/phone_export.rs).
+    pub(crate) staged_saves: crate::phone_export::StagedSaves,
+    /// A file that could not be written to the place chosen on the phone, to tell.
+    pub(crate) save_problem: Option<crate::phone_export::SaveProblem>,
     /// Selection as of the last Explorer sync.
     pub last_selection: Vec<Ref>,
     /// CPU time of the last frame's update + draw submission (ms).
@@ -532,6 +536,14 @@ pub struct PendingAfterSave {
     doc_id: u64,
     action: PendingAction,
     kind: WaitSaveKind,
+}
+
+#[cfg(test)]
+impl PendingAfterSave {
+    /// "Save first" before File > New, once the save dialog is open.
+    pub(crate) fn for_test_save_as(doc_id: u64) -> Self {
+        Self { doc_id, action: PendingAction::New, kind: WaitSaveKind::SaveAsDialog }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -995,6 +1007,8 @@ impl RustudioApp {
             sim_rate_counter: SimRateCounter::default(),
             confirm_discard: None,
             confirm_saving: None,
+            staged_saves: Default::default(),
+            save_problem: None,
             last_selection: Vec::new(),
             last_work_ms: 0.0,
             project: None,
@@ -1633,6 +1647,7 @@ impl Editor {
         self.flush_camera_state();
         self.autosave.on_document_closed();
         self.confirm_saving = None;
+        self.staged_saves.replace();
         self.reset_cloud_save_dialogs();
         self.game_settings.reset_for_new_place();
         // Another document closes the open project (open_project sets it again).
@@ -2288,8 +2303,11 @@ impl Editor {
             return;
         };
         let Some(path) = path else {
-            if purpose == Purpose::SaveAs && self.confirm_saving.as_ref().is_some_and(|p| p.kind == WaitSaveKind::SaveAsDialog) {
-                self.confirm_saving = None;
+            if purpose == Purpose::SaveAs {
+                self.stop_waiting_for_file();
+                if cfg!(any(target_os = "android", target_os = "ios")) {
+                    self.save_cancelled(&self.game.doc.title.clone());
+                }
             }
             return;
         };
@@ -2621,27 +2639,14 @@ impl Editor {
         if self.refuse_during_play("save") {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(id) = crate::phone_export::staged_id(&p) {
+            return self.stage_save(&p, id);
+        }
         self.game.sync_camera_to_doc();
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        let prev_path = self.game.doc.path.clone();
         match self.with_restored_anim_pose(|ed| ed.game.doc.save_to(&p)) {
             Ok(()) => {
-                #[cfg(target_os = "android")]
-                if p.to_string_lossy().contains("Exports/saf_") {
-                    // Android SAF exports stage into an ephemeral dir that
-                    // RustudioActivity deletes once flushed; don't leave
-                    // doc.path pointing at the deleted staging folder.
-                    self.game.doc.path = prev_path.filter(|old| !old.to_string_lossy().contains("Exports/saf_"));
-                }
-                #[cfg(target_os = "ios")]
-                let ios_staged_export = p.to_string_lossy().contains("rustudio_export_");
-                #[cfg(target_os = "ios")]
-                if ios_staged_export {
-                    // iOS "Save to Files…" stages into an ephemeral temp dir that
-                    // IosBridge deletes once UIDocumentPickerViewController finishes;
-                    // don't leave doc.path pointing at the deleted staging folder.
-                    self.game.doc.path = prev_path.filter(|old| !old.to_string_lossy().contains("rustudio_export_"));
-                }
+                self.staged_saves.replace();
                 self.autosave.on_manual_save(self.game.doc.id);
                 self.queue_file_preview(&p);
                 #[cfg(not(target_arch = "wasm32"))]
@@ -2651,16 +2656,6 @@ impl Editor {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "file".into());
-                #[cfg(target_os = "ios")]
-                if ios_staged_export {
-                    self.system(format!("Prepared '{name}' — choose destination in Files"));
-                    self.show_mobile_toast(
-                        "device-floppy",
-                        format!("Choose folder for {name}"),
-                        crate::mobile_ui::ActionToastTone::Neutral,
-                    );
-                    return;
-                }
                 self.system(format!("Saved to '{}'", p.display()));
                 self.show_mobile_toast(
                     "device-floppy",
@@ -2669,9 +2664,7 @@ impl Editor {
                 );
             }
             Err(e) => {
-                if self.confirm_saving.as_ref().is_some_and(|p| p.kind == WaitSaveKind::SaveAsDialog) {
-                    self.confirm_saving = None;
-                }
+                self.stop_waiting_for_file();
                 self.error(format!("Save failed: {e}"));
                 self.show_mobile_toast(
                     "alert-triangle",
@@ -2679,6 +2672,13 @@ impl Editor {
                     crate::mobile_ui::ActionToastTone::Warning,
                 );
             }
+        }
+    }
+
+    /// The save to a file that `save_then` waits for won't happen.
+    pub(crate) fn stop_waiting_for_file(&mut self) {
+        if self.confirm_saving.as_ref().is_some_and(|p| p.kind == WaitSaveKind::SaveAsDialog) {
+            self.confirm_saving = None;
         }
     }
 
@@ -4637,7 +4637,7 @@ impl Editor {
         self.confirm_saving = Some(PendingAfterSave { doc_id, action, kind });
     }
 
-    fn confirm_ui(&mut self, ctx: &egui::Context) {
+    pub(crate) fn confirm_ui(&mut self, ctx: &egui::Context) {
         if let Some(what) = &self.game.play_failure {
             let mut is_read = false;
             egui::Modal::new(egui::Id::new("play_failure")).show(ctx, |ui| {
@@ -4650,11 +4650,24 @@ impl Editor {
                 self.game.play_failure = None;
             }
         }
+        if let Some(problem) = &self.save_problem {
+            let mut is_read = false;
+            egui::Modal::new(egui::Id::new("save_problem")).show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(RichText::new(&problem.title).strong());
+                ui.label(&problem.text);
+                is_read = ui.button("OK").clicked();
+            });
+            if is_read {
+                self.save_problem = None;
+            }
+        }
         if let Some(pending) = self.confirm_saving.clone() {
+            let staged = self.staged_saves.waiting_for(pending.doc_id).map(|s| s.name.clone());
             let still_waiting = match pending.kind {
                 WaitSaveKind::CloudUpload => self.cloud_upload_pending(),
                 WaitSaveKind::SaveAsDialog => {
-                    self.dialogs.pending_is(&crate::file_dialog::Purpose::SaveAs)
+                    self.dialogs.pending_is(&crate::file_dialog::Purpose::SaveAs) || staged.is_some()
                 }
             };
             if still_waiting {
@@ -4683,6 +4696,19 @@ impl Editor {
                                 cancel = true;
                             }
                         });
+                    });
+                    if cancel {
+                        self.confirm_saving = None;
+                    }
+                } else if let Some(name) = staged {
+                    let mut cancel = false;
+                    egui::Modal::new(egui::Id::new("confirm_saving")).show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("Saving {name}…"));
+                        });
+                        // The copy goes on; only what was to follow is dropped.
+                        cancel = ui.button("Stay here").clicked();
                     });
                     if cancel {
                         self.confirm_saving = None;
@@ -6240,8 +6266,11 @@ impl eframe::App for RustudioApp {
         if self.egui_ctx.is_none() {
             rustudio_core::load_trace::mark("first ui pass");
             let ctx_clone = ui.ctx().clone();
+            let export_ctx = ctx_clone.clone();
+            rustudio_core::export_outcome::set_wake_callback(move || export_ctx.request_repaint());
             #[cfg(target_os = "ios")]
             {
+                rustudio_core::ios_ffi::watch_exports();
                 let wake_ctx = ctx_clone.clone();
                 rustudio_core::ios_ffi::set_input_wake_callback(move || {
                     wake_ctx.request_repaint();
@@ -6843,6 +6872,7 @@ impl RustudioApp {
             }
         }
         ed.poll_file_dialogs();
+        ed.poll_export_outcomes();
         #[cfg(any(target_os = "android", target_os = "ios"))]
         if ed.poll_mobile_place_open() {
             ui.centered_and_justified(|ui| {

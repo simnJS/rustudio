@@ -45,6 +45,7 @@ pub mod paths;
 pub mod test_files;
 pub mod platform;
 pub mod thermal;
+pub mod export_outcome;
 #[cfg(target_os = "ios")]
 pub mod ios_ffi;
 #[cfg(target_os = "android")]
