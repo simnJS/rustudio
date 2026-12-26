@@ -61,22 +61,27 @@ impl NameSight {
 
 impl Gui {
     /// Casts from the camera at `eye` to the Head of every name the last
-    /// draw asked about. Before each `draw` of a Play view.
-    pub fn sight_names(&mut self, d: &Document, scene: &Scene, eye: Vec3) {
+    /// draw asked about. Before each `draw` of a Play view. `drawn` is the
+    /// terrain the view shows, already decoded: terrain as the place saved it
+    /// has no shared grid, and decoding a big map again takes about 50 ms.
+    pub fn sight_names(&mut self, d: &Document, scene: &Scene, drawn: Option<&terrain::Voxels>, eye: Vec3) {
         let sight = self.name_sight.get_or_insert_with(NameSight::default);
         sight.seen.clear();
         if sight.wanted.is_empty() {
             return;
         }
         let _p = rustudio_core::bench::scope("name_sight");
-        let grid = terrain::Voxels::smooth_grid_bytes(&d.dom)
+        let shared = terrain::Voxels::smooth_grid_bytes(&d.dom)
             .and_then(Result::ok)
             .and_then(terrain_store::resolve)
             .and_then(Result::ok);
         for (hum, head) in std::mem::take(&mut sight.wanted) {
             let Some(at) = xform_of(d, head).map(|x| x.pos) else { continue };
             let blocked = part_between(d, scene, eye, at)
-                || grid.as_ref().is_some_and(|g| g.read(|v| terrain_between(v, eye, at)));
+                || match &shared {
+                    Some(grid) => grid.read(|v| terrain_between(v, eye, at)),
+                    None => drawn.is_some_and(|v| terrain_between(v, eye, at)),
+                };
             if !blocked {
                 sight.seen.push(hum);
             }
@@ -181,6 +186,15 @@ mod tests {
 
     /// The names drawn by a view that casts, draws, casts and draws.
     fn names(gui: &mut Gui, d: &mut Document, cam: &rustudio_render::camera::Camera) -> bool {
+        names_over(gui, d, cam, None)
+    }
+
+    fn names_over(
+        gui: &mut Gui,
+        d: &mut Document,
+        cam: &rustudio_render::camera::Camera,
+        drawn: Option<&terrain::Voxels>,
+    ) -> bool {
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let ctx = egui::Context::default();
         let mut store = rustudio_core::assets::AssetStore::default();
@@ -188,7 +202,7 @@ mod tests {
         scene.sync(d);
         gui.sync_roots(d);
         for _ in 0..2 {
-            gui.sight_names(d, &scene, cam.pos);
+            gui.sight_names(d, &scene, drawn, cam.pos);
             let mut out = ctx.run_ui(Default::default(), |ui| {
                 let mut painter = ui.painter().clone();
                 painter.set_clip_rect(rect);
@@ -292,5 +306,25 @@ mod tests {
         let mut v = terrain::Voxels::empty();
         v.fill_box([4, 0, 0], [5, 3, 3], terrain::WATER);
         assert!(!terrain_between(&v, eye, at));
+    }
+
+    /// Terrain as a place file holds it, which no script edited: no shared
+    /// grid, only the one the view drew from it.
+    #[test]
+    fn saved_terrain_hides_names() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().expect("workspace");
+        let ground = d.find_child(ws, "Terrain").unwrap_or_else(|| d.insert(ws, InstanceBuilder::new("Terrain")));
+        let cam = rustudio_render::camera::Camera::default();
+        character(&mut d, ws, cam.pos + cam.forward() * 40.0);
+        let mut gui = Gui::default();
+        for (material, shown) in [(6, false), (terrain::WATER, true)] {
+            let [x, y, z] = terrain::Voxels::world_to_cell((cam.pos + cam.forward() * 20.0).to_array());
+            let mut hill = terrain::Voxels::empty();
+            hill.fill_box([x - 1, y - 1, z - 1], [x + 1, y + 1, z + 1], material);
+            d.set_prop_live(ground, "SmoothGrid".into(), Variant::BinaryString(hill.encode().into()));
+            let drawn = terrain::Voxels::from_dom(&d.dom).unwrap().unwrap();
+            assert_eq!(names_over(&mut gui, &mut d, &cam, Some(&drawn)), shown, "behind material {material}");
+        }
     }
 }

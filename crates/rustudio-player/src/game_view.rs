@@ -4543,7 +4543,7 @@ impl Game {
             let hide_touch_cursor =
                 direct_touch || (self.touch_mode() && !vm_active && self.input_flip != crate::game::InputFlip::Mouse);
             let studio = self.play_game_input() && self.studio_tool_active(None);
-            let Game { doc, scene, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, .. } = self;
+            let Game { doc, scene, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, terrain_drawn, .. } = self;
             let show_core_gui = *show_core_gui;
             gui.hide_core_gui = !show_core_gui;
             // (RUSTUDIO_NO_GUI hides every GUI, to tell GUI from 3D in tests.)
@@ -4558,7 +4558,7 @@ impl Game {
                 gui.topbar_inset = topbar_inset;
                 gui.sync_roots(doc);
                 if playing {
-                    gui.sight_names(doc, scene, cam.pos);
+                    gui.sight_names(doc, scene, terrain_drawn.as_ref().map(|t| &t.2), cam.pos);
                 }
                 gui.draw(
                     &ctx,
@@ -7800,7 +7800,7 @@ impl Game {
         let no_gui = env_no_gui();
         let need_first_vf = {
             let _sgui = rustudio_core::bench::scope("client_win_gui");
-            let Game { assets, play, render_state, fixed_dt, show_core_gui, .. } = self;
+            let Game { assets, play, render_state, fixed_dt, show_core_gui, terrain_drawn, .. } = self;
             if let Some(win) = play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
                 win.gui.world_batches.clear();
                 win.gui.begin_vram_frame();
@@ -7825,7 +7825,7 @@ impl Game {
                     let layer = painter.layer_id();
                     let shapes_from = ctx.graphics_mut(|g| g.entry(layer).next_idx());
                     win.gui.sync_roots(&mut win.doc);
-                    win.gui.sight_names(&win.doc, &win.scene, win.cam.pos);
+                    win.gui.sight_names(&win.doc, &win.scene, terrain_drawn.as_ref().map(|t| &t.2), win.cam.pos);
                     win.gui.draw(
                         &ctx,
                         &gui_painter,
