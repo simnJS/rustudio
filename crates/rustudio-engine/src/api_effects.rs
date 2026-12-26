@@ -269,7 +269,6 @@ pub static WITHOUT_EFFECT: &[(&str, &str, bool)] = &[
     ("ProximityPromptService", "IndicatorHidden", true),
     ("ProximityPromptService", "IndicatorShown", true),
     ("ProximityPromptService", "MaxIndicatorsVisible", false),
-    ("ProximityPromptService", "MaxPromptsVisible", false),
     ("PyramidHandleAdornment", "Shading", false),
     ("RocketPropulsion", "ThrustD", false),
     ("RocketPropulsion", "ThrustP", false),

@@ -5927,6 +5927,19 @@ local function preferred_prompt(candidate, current)
     return not current or candidate.alignment > current.alignment
         or (candidate.alignment == current.alignment and candidate.order < current.order)
 end
+-- ProximityPromptService.MaxPromptsVisible: at most `most` prompts show
+-- (Roblox's docs). Which ones is an estimate: those Exclusivity prefers.
+local function keep_most_preferred(want, most)
+    local list = {}
+    for _, c in want do
+        -- (a prompt right at the camera has no direction: last)
+        if c.alignment ~= c.alignment then c.alignment = -1 end
+        table.insert(list, c)
+    end
+    if #list <= most then return end
+    table.sort(list, preferred_prompt)
+    for i = math.max(most, 0) + 1, #list do want[list[i].p] = nil end
+end
 local function prompt_clear(prompt, character, origin, direction)
     local params = RaycastParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
@@ -6019,7 +6032,7 @@ local function step_prompts()
                 local ex = p.Exclusivity
                 local c = { p = p, order = order, alignment = view.LookVector:Dot(sightline.Unit) }
                 if ex == Enum.ProximityPromptExclusivity.AlwaysShow then
-                    want[p] = true
+                    want[p] = c
                 elseif ex == Enum.ProximityPromptExclusivity.OneGlobally then
                     if preferred_prompt(c, best_all) then best_all = c end
                 else
@@ -6028,11 +6041,12 @@ local function step_prompts()
                 end
             end
         end
-        for _, c in best_key do want[c.p] = true end
-        if best_all then want[best_all.p] = true end
+        for _, c in best_key do want[c.p] = c end
+        if best_all then want[best_all.p] = best_all end
     end
     local pps = svc("ProximityPromptService")
     if pps and not pps.Enabled then want = {} end
+    if pps and next(want) then keep_most_preferred(want, pps.MaxPromptsVisible) end
     local input_type = prompt_ui_state.input_type()
     for p in shown_prompts do
         if not want[p] or shown_prompts[p] ~= input_type then

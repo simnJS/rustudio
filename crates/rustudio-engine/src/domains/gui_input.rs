@@ -3910,6 +3910,72 @@ mod prompt_ui_tests {
         (rt, opt_inst(&p).unwrap(), opt_inst(&a).unwrap(), opt_inst(&b).unwrap())
     }
 
+    /// ProximityPromptService.MaxPromptsVisible limits the prompts shown at
+    /// once, keeping those nearest the middle of the view.
+    #[test]
+    fn max_prompts_visible_limits_the_prompts_shown() {
+        let mut d = rustudio_core::doc::Document::new_place();
+        d.ensure_services();
+        let root = d.dom.root_ref();
+        let ws = d.workspace().unwrap();
+        let players = d.find_child(root, "Players").unwrap();
+        let body = rbx_dom_weak::InstanceBuilder::new("Part").with_name("HumanoidRootPart").with_property("Anchored", true);
+        let char = d.dom.insert(ws, rbx_dom_weak::InstanceBuilder::new("Model").with_name("Me").with_child(body));
+        let me = rbx_dom_weak::InstanceBuilder::new("Player").with_name("Me").with_property("Character", Variant::Ref(char));
+        let me = d.dom.insert(players, me);
+        d.dom.get_by_ref_mut(players).unwrap().properties.insert("LocalPlayer".into(), Variant::Ref(me));
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        w.input.view_size = [1000.0, 800.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        let before = set_disable_studio_prompt_ui(true);
+        let shown = |setup: &str| -> String {
+            rt.lua.load(setup).exec().unwrap();
+            for _ in 0..3 {
+                rt.step(1.0 / 60.0);
+            }
+            rt.lua
+                .load("local s = {} for name in _G.shown do table.insert(s, name) end table.sort(s) return table.concat(s, ',')")
+                .eval()
+                .unwrap()
+        };
+        let all = shown(
+            r#"
+            local root = workspace.Me.HumanoidRootPart
+            root.Position = Vector3.new(0, 50, 0)
+            local camera = workspace.CurrentCamera
+            camera.CameraType = Enum.CameraType.Scriptable
+            camera.CFrame = CFrame.lookAt(Vector3.new(0, 50, 5), Vector3.new(0, 50, -5))
+            _G.shown = {}
+            local service = game:GetService("ProximityPromptService")
+            assert(service.MaxPromptsVisible == 16)
+            service.PromptShown:Connect(function(p) _G.shown[p.Name] = true end)
+            service.PromptHidden:Connect(function(p) _G.shown[p.Name] = nil end)
+            for i, name in { "Middle", "Near", "Far" } do
+                local part = Instance.new("Part")
+                part.Anchored = true
+                part.Position = Vector3.new(i - 1, 50, -5)
+                part.Parent = workspace
+                local p = Instance.new("ProximityPrompt")
+                p.Name, p.RequiresLineOfSight = name, false
+                p.Exclusivity = Enum.ProximityPromptExclusivity.AlwaysShow
+                p.Parent = part
+            end
+            "#,
+        );
+        assert_eq!(all, "Far,Middle,Near");
+        let limit = |n: i32| format!("game:GetService('ProximityPromptService').MaxPromptsVisible = {n}");
+        assert_eq!(shown(&limit(2)), "Middle,Near");
+        assert_eq!(shown(&limit(1)), "Middle");
+        assert_eq!(shown(&limit(0)), "");
+        assert_eq!(shown(&limit(3)), "Far,Middle,Near");
+        set_disable_studio_prompt_ui(before);
+        let w = rt.leave();
+        assert!(w.output.iter().all(|(l, _)| *l != rustudio_core::log::Level::Error), "{:?}", w.output);
+    }
+
     fn deliver(rt: &Runtime, prompt: Ref, player: Ref, kind: &str, expected: &str) {
         let args = [Xfer::Str(ENGINE_MSG.into()), Xfer::Str(kind.as_bytes().into())];
         engine_message(rt, prompt, player, &args, &Some);
