@@ -401,6 +401,75 @@ MatchmakingType; Attachment.Rotation / WorldRotation.
 The measurements are kept in `../checks/coverage/` (`round-12-start.json`,
 `round-12.json`, and the before / after gap files of each place).
 
+## API without effect
+
+Which members a game script may use (Security None and no capability that only
+plugins or Roblox have; not deprecated, hidden or NotScriptable) do something
+here, read from the engine, player, render, physics and core sources by
+`python3 tools/api_effects.py`. Run it again after implementing a member;
+`--why Class.Member` shows what a verdict rests on. A member has an effect
+when a function outside the tests uses its name together with its class:
+writing the value, declaring an event or listing the name in a table is not
+enough. What the scan can't tell is listed by hand in the tool, with the
+reason.
+
+How often it is wrong: of 40 members drawn at random and checked by hand (20
+"has an effect", 20 "none"; from the evidence and the code around it), 1 was:
+a property only ever written, called working (2.5 %; that case is fixed
+since). An earlier 40, all "has an effect", had 2. It does not see a member
+that works on the client only or the server only, nor one that always answers
+the same constant.
+
+<!-- api_effects.py: begin -->
+| | Has an effect | None | None, and none expected | Unsure |
+|---|---|---|---|---|
+| Properties a script can set | 1687 | 296 | 185 | 30 |
+| Read-only properties | 346 | 17 | 19 | 10 |
+| Events | 311 | 8 | 45 | 3 |
+| Functions | 1253 | 32 | 13 | 8 |
+| Callbacks | 9 | 1 | 0 | 0 |
+
+The twenty without effect that games use most (order: an estimate):
+
+1. Tool.ToolTip
+2. ClickDetector.CursorIcon
+3. GuiService.AutoSelectGuiEnabled
+4. GuiService.GuiNavigationEnabled
+5. Humanoid.NameOcclusion
+6. ProximityPromptService.MaxPromptsVisible
+7. ScrollingFrame.ElasticBehavior
+8. GuiObject.SelectionOrder
+9. StarterPlayer.UserEmotesEnabled
+10. CharacterMesh.OverlayTextureId
+11. CharacterMesh.BaseTextureId
+12. VehicleSeat.HeadsUpDisplay
+13. TextLabel.TextDirection
+14. DragDetector.RunLocally
+15. BoxHandleAdornment.Shading
+16. ColorCorrectionEffect.ColorLutContent
+17. UIGradient.TileMode
+18. Decal.UVOffset
+19. Decal.UVScale
+20. UIDragDetector.CursorIcon
+
+Events nothing fires: **Player** EmotesLoaded; **ProximityPrompt** IndicatorHidden, IndicatorShown; **ProximityPromptService** IndicatorHidden, IndicatorShown; **UserInputService** TouchDrag; **VideoFrame** SubtitlesChanged; **VideoPlayer** PlayFailed.
+
+Properties nothing reads: **Atmosphere** StartDistance; **AudioEmitter** DiffractionEnabled, OcclusionEnabled, ReverbEnabled; **AudioListener** DiffractionEnabled, OcclusionEnabled, ReverbEnabled; **AudioTextToSpeech** VoiceId; **AvatarAccessoryRules** BackAccessoryOverride, FaceAccessoryOverride, FrontAccessoryOverride, HairAccessoryOverride, HeadAccessoryOverride, NeckAccessoryOverride, ShoulderAccessoryOverride, WaistAccessoryOverride; **AvatarAnimationRules** CheerEmoteOverride, Dance2EmoteOverride, Dance3EmoteOverride, DanceEmoteOverride, LaughEmoteOverride, PointEmoteOverride, WaveEmoteOverride; **AvatarBodyRules** HeadOverride, LeftArmOverride, LeftLegOverride, RightArmOverride, RightLegOverride, TorsoOverride; **AvatarClothingRules** ClassicPantsOverride, ClassicShirtOverride, ClassicTShirtOverride, DressSkirtAccessoryOverride, JacketAccessoryOverride, LeftShoeAccessoryOverride, PantsAccessoryOverride, RightShoeAccessoryOverride, ShirtAccessoryOverride, ShortsAccessoryOverride, SweaterAccessoryOverride, TShirtAccessoryOverride; **AvatarCollisionRules** HitboxSize, TouchAndQueryDetectionMode; **BallSocketConstraint** Radius; **BasePart** AudioCanCollide; **BodyPartDescription** HeadShape; **BoxHandleAdornment** Shading; **ChannelSelectorSoundEffect** Channel; **CharacterMesh** BaseTextureId, OverlayTextureId; **ClickDetector** CursorIcon, CursorIconContent; **ColorCorrectionEffect** ColorLutContent, ColorLutIntensity; **CompositeValueCurve** CurveType; **CompressorSoundEffect** SideChain; **ConeHandleAdornment** Hollow, Shading; **ControllerPartSensor** LadderSearchHeight; **CylinderHandleAdornment** Shading; **Decal** UVOffset, UVScale; **DigitsRigDescription** Index1, Index1TposeAdjustment, Index2, Index2TposeAdjustment, Index3, Index3TposeAdjustment, IndexRange, IndexSize, Middle1, Middle1TposeAdjustment, Middle2, Middle2TposeAdjustment, Middle3, Middle3TposeAdjustment, MiddleRange, MiddleSize, Pinky1, Pinky1TposeAdjustment, Pinky2, Pinky2TposeAdjustment, Pinky3, Pinky3TposeAdjustment, PinkyRange, PinkySize, Ring1, Ring1TposeAdjustment, Ring2, Ring2TposeAdjustment, Ring3, Ring3TposeAdjustment, RingRange, RingSize, Side, Thumb1, Thumb1TposeAdjustment, Thumb2, Thumb2TposeAdjustment, Thumb3, Thumb3TposeAdjustment, ThumbRange, ThumbSize; **DragDetector** ActivatedCursorIcon, ActivatedCursorIconContent, KeyboardModeSwitchKeyCode, RunLocally, TrackballRadialPullFactor, TrackballRollFactor; **Glue** F0; **GroundController** AccelerationLean; **GuiObject** SelectionOrder; **GuiService** AutoSelectGuiEnabled, GuiNavigationEnabled; **HandleAdornment** AdornCullingMode; **Humanoid** NameOcclusion; **HumanoidDescription** StaticFacialAnimation, UseAvatarSettings; **HumanoidRigDescription** ChestRangeMax, ChestRangeMin, ChestSize, ChestTposeAdjustment, HeadBaseRangeMax, HeadBaseRangeMin, HeadBaseSize, HeadBaseTposeAdjustment, LeftAnkleRangeMax, LeftAnkleRangeMin, LeftAnkleSize, LeftAnkleTposeAdjustment, LeftClavicleRangeMax, LeftClavicleRangeMin, LeftClavicleSize, LeftClavicleTposeAdjustment, LeftElbowRangeMax, LeftElbowRangeMin, LeftElbowSize, LeftElbowTposeAdjustment, LeftHipRangeMax, LeftHipRangeMin, LeftHipSize, LeftHipTposeAdjustment, LeftKneeRangeMax, LeftKneeRangeMin, LeftKneeSize, LeftKneeTposeAdjustment, LeftShoulderRangeMax, LeftShoulderRangeMin, LeftShoulderSize, LeftShoulderTposeAdjustment, LeftToeBaseRangeMax, LeftToeBaseRangeMin, LeftToeBaseSize, LeftToeBaseTposeAdjustment, LeftWristRangeMax, LeftWristRangeMin, LeftWristSize, LeftWristTposeAdjustment, NeckRangeMax, NeckRangeMin, NeckSize, NeckTposeAdjustment, RightAnkleRangeMax, RightAnkleRangeMin, RightAnkleSize, RightAnkleTposeAdjustment, RightClavicleRangeMax, RightClavicleRangeMin, RightClavicleSize, RightClavicleTposeAdjustment, RightElbowRangeMax, RightElbowRangeMin, RightElbowSize, RightElbowTposeAdjustment, RightHipRangeMax, RightHipRangeMin, RightHipSize, RightHipTposeAdjustment, RightKneeRangeMax, RightKneeRangeMin, RightKneeSize, RightKneeTposeAdjustment, RightShoulderRangeMax, RightShoulderRangeMin, RightShoulderSize, RightShoulderTposeAdjustment, RightToeBaseRangeMax, RightToeBaseRangeMin, RightToeBaseSize, RightToeBaseTposeAdjustment, RightWristRangeMax, RightWristRangeMin, RightWristSize, RightWristTposeAdjustment, RootRangeMax, RootRangeMin, RootSize, RootTposeAdjustment, SpineRangeMax, SpineRangeMin, SpineSize, SpineTposeAdjustment, WaistRangeMax, WaistRangeMin, WaistSize, WaistTposeAdjustment; **InputActionLabel** FontFace, ImageColor3, ImageTransparency, InputAction, TextColor3, TextSize, TextTransparency, TextWrapped, TextXAlignment, TextYAlignment; **InputBinding** DisplayImage, PointerIndex, PressedThreshold, ReleasedThreshold; **MakeupDescription** MakeupType; **MaterialVariant** MaterialPattern; **ParticleEmitter** AlphaErosion, BaseWarpStrength, DetailEnabled, DetailRotSpeed, DetailRotation, DetailScrollSpeedX, DetailScrollSpeedY, DetailSize, DetailSquash, DetailWarpStrength, FlipbookIncompatible, WarpEnabled, WarpRotSpeed, WarpRotation, WarpScrollSpeedX, WarpScrollSpeedY, WarpSize, WarpSquash; **ParticleEmitter2D** AlphaErosion, BaseWarpStrength, DetailContent, DetailEnabled, DetailRotSpeed, DetailRotation, DetailScrollSpeedX, DetailScrollSpeedY, DetailSize, DetailSquash, DetailWarpStrength, WarpContent, WarpEnabled, WarpRotSpeed, WarpRotation, WarpScrollSpeedX, WarpScrollSpeedY, WarpSize, WarpSquash; **ProximityPrompt** MaxIndicatorDistance; **ProximityPromptService** MaxIndicatorsVisible, MaxPromptsVisible; **PyramidHandleAdornment** Shading; **RocketPropulsion** ThrustD, ThrustP; **ScrollingFrame** ElasticBehavior; **SoundService** DiffractionEnabled, ListenerCFrame, ListenerObject, OcclusionEnabled, ReverbEnabled; **SphereHandleAdornment** Shading; **StarterPlayer** ClassicDeath, PlaceAvatarRules, UserEmotesEnabled; **SurfaceGui** ToolPunchThroughDistance; **TextBox** OpenTypeFeatures, ShowNativeInput, TextDirection; **TextButton** OpenTypeFeatures, TextDirection; **TextChannelWindow** ShowAvatars, UseDefaultFont; **TextChatCommand** DeliverMessage, MatchMode; **TextLabel** OpenTypeFeatures, TextDirection; **Tool** ToolTip; **UIDragDetector** ActivatedCursorIcon, CursorIcon, SelectionModeDragSpeed, SelectionModeRotateSpeed, UIDragSpeedAxisMapping; **UIGradient** TileMode; **VehicleSeat** HeadsUpDisplay; **Workspace** AirTurbulenceIntensity.
+
+Stub functions (each says so on its first call): **AdService** RegisterDisclosureButton, RegisterImpressionSource; **AnimationClipProvider** GetAnimatedImageClipsChangedSignal, AddAnimatedImageClipAsync, GetAnimatedImageClipFramesAsync, GetAnimatedImageClipsAsync, GetAnimatedImageFrameIndexAtTimeAsync; **AssetService** ComposeDecalAsync, CreatePlaceAsync, PromptCreatePlatformContentAsync, SavePlaceAsync; **GenerationService** GetModelGenerationStatus, GenerateMeshAsync, GenerateModelAsync, GetGenerationBalanceAsync, GetGenerationDetailsAsync, GetGenerationModelSchemaAsync, ListGenerationModelsAsync, LoadModelGenerationResultAsync, StartModelGenerationAsync; **GeometryService** SplitApartAsync; **HapticEffect** GetWaveformKeys; **InputBinding** Recalibrate; **LanguageService** GetCapabilitiesUsedInPackageAsync; **ModerationService** CreateReviewableContentAsync; **RunService** BindToAnimationParallel, BindToSimulationParallel; **SerializationService** DeserializeValue, SerializeValue; **StandardQueue** BatchCommitAsync; **VirtualInput** SendTouch; **WebSocketService** CreateClient.
+
+None expected, never reported:
+
+- Studio's own tools: 181 members of AdPlacement, AnimationImportData, AssetDeliveryProxy, AssetPatchSettings, AuroraScriptObject, BaseImportData, ExecutedRemoteCommand, Feature, FeatureMatchingService, FunctionalTest, GroupImportData, ImportSession, IncrementalPatchBuilder, LiveSyncService, MaterialImportData, MeshImportData, MicroProfilerService, NetworkClient, NetworkMarker, NetworkSettings, PatchMapping, PluginAction, PluginDragEvent, PluginGui, PluginMenu, PluginToolbarButton, RTAnimationTracker, ReflectionMetadataClass, ReflectionMetadataItem, RenderingTest, RootImportData, RuntimeContentService, SceneAnalysisService, ScriptDebugger, StudioAttachment, StudioDeviceSimulatorService, SyncScriptBuilder, TaskScheduler, TerrainDetail, TestService, TrackerLodController.
+- Roblox's app: 40 members of AdGui, AvatarCreationService, BaseCoreGuiConfiguration, CaptureService, CapturesViewConfiguration, CoreGuiConfiguration, ExperienceInviteOptions, NotificationService, PlayerListConfiguration, PointsService, ScreenshotHud, SelfViewConfiguration, SocialService, TeleportOptions, UserGameSettings.
+- Roblox's servers: 9 members of DataModel, TeleportService, TextGenerator, Workspace.
+- hardware rustudio does not drive: 17 members of AudioDeviceInput, DragDetector, GuiButton, UserInputService, VRService, VideoDeviceInput.
+- only tunes how Roblox runs: 6 members of AnimationNodeDefinition, AnimationValueNodeDefinition, Animator, SoundService, StateMachineTransitionDefinition, Workspace.
+- nothing in Studio either: 9 members of CollectionService, FloorWire, HopperBin, Humanoid, Skin, VelocityMotor.
+
+Unsure (the name is used, but for another class; never reported): **AnimationPlayer** AnimationContent, AutoPlay, Enabled, IsPlaying, Loop, Speed, TimePosition, Ended, Stopped; **AudioEmitter** AcousticSimulationEnabled; **AudioListener** AcousticSimulationEnabled; **AudioSpeechToText** Text; **AudioTextToSpeech** AutoLocalize; **BillboardGui** CurrentDistance; **BoxHandleAdornment** DoubleSided; **ConeHandleAdornment** DoubleSided; **CylinderHandleAdornment** DoubleSided; **DragDetector** SecondaryAxis, WorldAxis, WorldSecondaryAxis; **Fire** TimeScale; **GuiService** MenuIsOpen; **HumanoidRigDescription** Chest, HeadBase, LeftClavicle, LeftToeBase, RightClavicle, RightToeBase, Root; **ImageHandleAdornment** DoubleSided; **InputAction** PreferredBinding; **MaterialVariant** CustomPhysicalProperties; **PartOperation** TriangleCount; **ParticleEmitter2D** LightInfluence; **PlayerGui** SelectionImageObject; **PyramidHandleAdornment** DoubleSided; **QueueMessage** Id; **SphereHandleAdornment** DoubleSided; **UIGridLayout** AbsoluteCellCount, AbsoluteCellSize; **UserInputService** OnScreenKeyboardPosition, OnScreenKeyboardSize; **WebStreamClient** Error.
+<!-- api_effects.py: end -->
+
 ## Render divergence (after Place A plays cleanly)
 
 Round 12 fidelity scores (render, settled shots): Place A 49.5, demo 69.3
