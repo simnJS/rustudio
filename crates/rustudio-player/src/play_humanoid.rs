@@ -5779,3 +5779,62 @@ mod floor_material_tests {
         game.stop_play(&mut ());
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod shift_lock_script_tests {
+    use crate::game::Game;
+    use rustudio_engine::runtime::Side;
+
+    /// A script that turns the character each RenderStepped (a shift lock,
+    /// here facing a camera that yaws 1.5 rad/s) by writing its root's
+    /// CFrame where it is. It walks as fast as without, at a display
+    /// rate whose frames end between two solves too (100 and 144 Hz: it
+    /// walked 13.33 and 11.20 studs/s), and faces the camera.
+    #[test]
+    fn a_shift_lock_script_does_not_slow_the_walk() {
+        for fps in [60.0f32, 100.0, 144.0] {
+            let mut game = Game::new(None);
+            game.fixed_dt = Some(1.0 / fps);
+            game.start_play_joined();
+            assert!(game.is_playing());
+            let ctx = egui::Context::default();
+            let tick = |game: &mut Game, seconds: f32| {
+                for _ in 0..(fps * seconds) as usize {
+                    game.play_tick(&ctx, 1.0 / fps, &mut (), true, false);
+                }
+            };
+            let root = |game: &mut Game| {
+                let read = r#"local ch = game.Players.LocalPlayer.Character
+                    local at, look = ch.HumanoidRootPart.CFrame, ch:GetAttribute("Look")
+                    error(`RES[{at.Z},{at.LookVector:Dot(look)}]`, 0)"#;
+                let err = game.run_luau(Side::Client, read).unwrap_or_default();
+                let res = err.split("RES[").nth(1).and_then(|s| s.split(']').next()).unwrap_or_else(|| panic!("{err}"));
+                let (z, facing) = res.split_once(',').unwrap();
+                (z.parse::<f32>().unwrap(), facing.parse::<f32>().unwrap())
+            };
+            tick(&mut game, 1.0);
+            assert_eq!(game.run_luau(Side::Client, SCRIPT), None);
+            tick(&mut game, 0.5);
+            let (z0, _) = root(&mut game);
+            tick(&mut game, 1.0);
+            let (z1, facing) = root(&mut game);
+            assert!((z0 - z1 - 16.0).abs() < 0.3, "{fps} fps: {} studs/s at WalkSpeed 16", z0 - z1);
+            assert!(facing > 0.999, "{fps} fps: faces {facing} of the camera's way");
+        }
+    }
+
+    const SCRIPT: &str = r#"
+        local run = game:GetService("RunService")
+        local ch = game.Players.LocalPlayer.Character
+        local hum, hrp = ch:FindFirstChildOfClass("Humanoid"), ch.HumanoidRootPart
+        run.PreAnimation:Connect(function() hum:Move(Vector3.new(0, 0, -1)) end)
+        hum.AutoRotate = false
+        local yaw = 0
+        run.RenderStepped:Connect(function(dt)
+            yaw += 1.5 * dt
+            local look = Vector3.new(math.cos(yaw), 0, math.sin(yaw))
+            ch:SetAttribute("Look", look)
+            hrp.CFrame = CFrame.new(hrp.Position, hrp.Position + look)
+        end)
+    "#;
+}

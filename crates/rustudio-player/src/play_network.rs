@@ -5567,6 +5567,52 @@ mod parallel_solo_parity_tests {
         );
     }
 
+    /// A script that turns the character each RenderStepped (the root's
+    /// CFrame where it is, turned to the camera) on a client's own thread at
+    /// a 100 Hz display, the server at 60: the character walks as fast as
+    /// without, on both sides (it walked 13.33 studs/s).
+    #[test]
+    fn a_shift_lock_script_does_not_slow_the_walk() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        pair.guest_game.fixed_dt = Some(0.01);
+        let script = r#"
+            local run = game:GetService("RunService")
+            local ch = game.Players.LocalPlayer.Character
+            local hum, hrp = ch:FindFirstChildOfClass("Humanoid"), ch.HumanoidRootPart
+            run.PreAnimation:Connect(function() hum:Move(Vector3.new(0, 0, -1)) end)
+            hum.AutoRotate = false
+            local yaw = 0
+            run.RenderStepped:Connect(function(dt)
+                yaw += 1.5 * dt
+                local look = Vector3.new(math.cos(yaw), 0, math.sin(yaw))
+                hrp.CFrame = CFrame.new(hrp.Position, hrp.Position + look)
+            end)
+        "#;
+        assert_eq!(pair.guest_game.run_luau(Side::Client, script), None);
+        let kb = PlayKeyboard::unfocused();
+        let mut frame = 0;
+        let mut run = |pair: &mut LocalSoloPair, frames: usize| {
+            for _ in 0..frames {
+                // Three server frames each five of the client's.
+                if frame % 5 % 2 == 0 {
+                    receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+                    pair.host.step_play(1.0 / 60.0, &mut (), &kb, false);
+                    publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+                }
+                pair.guest.tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, 0.01, true).expect("guest tick");
+                frame += 1;
+            }
+        };
+        run(&mut pair, 50);
+        let at = "game.Players:GetPlayers()[1].Character.HumanoidRootPart.Position";
+        let was = [pair.guest_vec(at).z, pair.host_root_pos().z];
+        run(&mut pair, 100);
+        for (side, was, now) in [("client", was[0], pair.guest_vec(at).z), ("server", was[1], pair.host_root_pos().z)] {
+            assert!((was - now - 16.0).abs() < 0.6, "{side}: {} studs/s at WalkSpeed 16", was - now);
+        }
+    }
+
     #[test]
     fn parallel_solo_walkspeed_jumpheight_and_shift_lock_yaw() {
         let mut pair = LocalSoloPair::new(|_| {});

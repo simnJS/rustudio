@@ -638,6 +638,17 @@ impl StudioSolver {
         Some((span.from_pos.lerp(span.to_pos, u), span.from_rot.slerp(span.to_rot, u).normalize()))
     }
 
+    /// Turns a body's last solve with the body (a script's turn between two
+    /// solves): `shown_pose` goes on along it, turned.
+    pub fn turn_span(&mut self, b: rp::RigidBodyHandle, turn: Quat) {
+        let (i, g) = b.into_raw_parts();
+        let Some(p) = self.bodies.persist.get_mut(i as usize).filter(|p| p.live && p.generation == g) else { return };
+        if let Some(span) = p.span.as_mut() {
+            span.from_rot = (turn * span.from_rot).normalize();
+            span.to_rot = (turn * span.to_rot).normalize();
+        }
+    }
+
     /// Touching pairs narrow.rs made alone (Stats.ContactsCount adds them to rapier's).
     pub fn external_touching(&self) -> usize {
         self.contacts.external_touching()
