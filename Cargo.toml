@@ -40,7 +40,7 @@ rbx_reflection_database = "3"
 rbx_reflection = "7"
 rbx_types = "3"
 glam = { version = "0.30", features = ["bytemuck", "serde"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga", "gif"] }
 flate2 = "1"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
