@@ -180,12 +180,18 @@ fn pure_rust_quic_over_node_tc_udp_relay_end_to_end() {
         }
         Err(e) => panic!("spawn node scripts/tc-udp-relay.mjs: {e}"),
     };
-    let _relay_guard = ChildGuard(child);
+    let mut relay_guard = ChildGuard(child);
 
-    // Wait for TCP listen readiness.
+    // Wait for TCP listen readiness. (5 s were once not enough on a Windows CI
+    // machine; a relay that fails ends the wait at once.)
     let ws_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ws_port);
-    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    let ready_deadline = Instant::now() + Duration::from_secs(60);
     while TcpStream::connect(ws_addr).is_err() {
+        if let Some(status) = relay_guard.0.try_wait().unwrap() {
+            let mut why = String::new();
+            let _ = relay_guard.0.stderr.take().unwrap().read_to_string(&mut why);
+            panic!("tc-udp-relay ended with {status}: {why}");
+        }
         assert!(Instant::now() < ready_deadline, "tc-udp-relay did not start in time");
         std::thread::sleep(Duration::from_millis(25));
     }
