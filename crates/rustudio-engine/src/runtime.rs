@@ -5604,6 +5604,9 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
     let class_u = instance.class;
     let route = routes::route(class_u, key, atom);
     let info = route.set?;
+    if route.dead {
+        return None;
+    }
     let ext_bypass = key == "CFrame"
         && doc::is_a(class_u.as_str(), "BasePart")
         && matches!(
@@ -5787,6 +5790,9 @@ pub(crate) fn typed_write_direct(
     }
     let route = routes::route(class_u, key, atom);
     let Some(info) = route.set else { return false };
+    if route.dead {
+        return false;
+    }
     let is_base_part = doc::is_a(class_u.as_str(), "BasePart");
     let unparented_part_xf = is_base_part
         && matches!(info.canon.as_str(), "CFrame" | "Size")
@@ -6183,7 +6189,11 @@ fn newindex_entry(lua: &Lua, r: Ref, key: &str, value: Value, atom: i32) -> mlua
             return Ok(());
         }
     }
-    newindex_routed(lua, r, key, value, class_u, &rt)
+    newindex_routed(lua, r, key, value, class_u, &rt)?;
+    if rt.dead {
+        stubs::note_write(lua, r, class_u.as_str(), key, &rt);
+    }
+    Ok(())
 }
 
 fn index(lua: &Lua, r: Ref, key: &str) -> mlua::Result<Value> {
@@ -15224,6 +15234,7 @@ impl Runtime {
                         return Err(rt_err("RenderStepped event can only be used from local scripts"));
                     }
                 }
+                stubs::note_event(lua, inst.0, &name);
                 let uname = sig_key_name(lua, &name);
                 if replay_equipped(lua, (inst.0, uname), None, Some(&th)) {
                     return Ok(());
@@ -15365,6 +15376,9 @@ impl Runtime {
                     }
                 }
                 let dead = dead.unwrap_or(false);
+                if !dead {
+                    stubs::note_event(lua, inst.0, &name);
+                }
                 let uname = sig_key_name(lua, &name);
                 let id = {
                     let mut s = signals(lua)?;
@@ -19513,6 +19527,7 @@ pub(crate) unsafe fn connect_signal_fast(
             | "DescendantRemoving"
     ) && (security::is_restricted_event(name)
         || is_remote_event_signal(name)
+        || stubs::dead_event_name(name)
         || name == "PromptBulkPurchaseFinished")
     {
         return false;

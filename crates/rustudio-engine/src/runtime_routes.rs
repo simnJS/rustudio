@@ -179,6 +179,9 @@ pub(super) struct Route {
     pub set_attachment: bool,
     pub set_part: bool,
     pub set: Option<SetInfo>,
+    /// Writing it has no effect here (stubs.rs tells the script's author):
+    /// every write takes the full path, newindex_entry.
+    pub dead: bool,
     /// A read no handler takes part in: the name, class name or parent, or
     /// a reflected property no domain / runtime_ext / core getter computes
     /// (answered from the stored value when there is one), no gate.
@@ -398,6 +401,7 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
         set_part: doc::is_a(c, "BasePart")
             && matches!(key, "Position" | "Orientation" | "Rotation" | "BrickColor" | "brickColor" | "AssemblyLinearVelocity" | "Velocity"),
         set,
+        dead: crate::runtime::stubs::dead(c, key, false).is_some(),
         // (a script-hidden property may yield to a child: the full path)
         plain: plain && !restricted && !prop_hidden_from_scripts(c, key),
         child_only: special == Special::None
