@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::ops::Range;
 
 /// Single atomic operation kind inside a `JupiterOp` payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,42 +167,134 @@ fn ceil_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
+/// Edits a diff may find before [`diff_runs`] gives up and calls the whole range changed
+/// (its time and memory grow with the square of this).
+const DIFF_MAX_EDITS: usize = 1000;
+
+/// Shortest-edit diff (Myers) of two token lists: the changed runs, as `(old, new)` ranges.
+fn diff_runs<T: PartialEq>(old: &[T], new: &[T]) -> Vec<(Range<usize>, Range<usize>)> {
+    let (n, m) = (old.len(), new.len());
+    let limit = (n + m).min(DIFF_MAX_EDITS);
+    let mid = limit + 1;
+    // Furthest `old` index reached on each diagonal (`old` index - `new` index).
+    let mut reach = vec![0usize; 2 * mid + 1];
+    let mut steps: Vec<Vec<usize>> = Vec::new();
+    let insert_first = |reach: &[usize], base: usize, k: usize, d: usize| {
+        k == base - d || (k != base + d && reach[k - 1] < reach[k + 1])
+    };
+    for d in 0..=limit {
+        steps.push(reach[mid - d..=mid + d].to_vec());
+        for k in (mid - d..=mid + d).step_by(2) {
+            let mut x = match insert_first(&reach, mid, k, d) {
+                _ if d == 0 => 0,
+                true => reach[k + 1],
+                false => reach[k - 1] + 1,
+            };
+            // Diagonals that left the grid hold no path.
+            let Some(mut y) = (x + mid).checked_sub(k).filter(|&y| y <= m && x <= n) else {
+                reach[k] = x;
+                continue;
+            };
+            while x < n && y < m && old[x] == new[y] {
+                x += 1;
+                y += 1;
+            }
+            reach[k] = x;
+            if x < n || y < m {
+                continue;
+            }
+            // Walk the steps back from the end, gathering neighbouring edits into runs.
+            let mut runs: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+            let mut k = k;
+            for d in (1..=d).rev() {
+                let before = &steps[d];
+                let inserted = insert_first(before, d, k + d - mid, d);
+                let from = if inserted { k + 1 } else { k - 1 };
+                let (px, x) = (before[from + d - mid], before[from + d - mid] + usize::from(!inserted));
+                let (py, y) = (px + mid - from, x + mid - k);
+                match runs.last_mut() {
+                    Some((o, w)) if o.start == x && w.start == y => {
+                        o.start = px;
+                        w.start = py;
+                    }
+                    _ => runs.push((px..x, py..y)),
+                }
+                k = from;
+            }
+            runs.reverse();
+            return runs;
+        }
+    }
+    vec![(0..n, 0..m)]
+}
+
 /// Computes minimal UTF-8 byte-indexed delete/insert atoms transforming `old`
-/// into `new`. Atom boundaries are always aligned to UTF-8 scalar boundaries
-/// so multi-byte characters are never split on the wire.
+/// into `new`: one delete/insert pair for each place that changed (whole lines first,
+/// then characters inside them), so a concurrent edit between two places meets neither.
+/// Atom boundaries are always aligned to UTF-8 scalar boundaries so multi-byte
+/// characters are never split on the wire.
 pub fn diff_to_atoms(old: &str, new: &str) -> Vec<Atom> {
     if old == new {
         return Vec::new();
     }
-    let mut prefix = 0usize;
-    for (oc, nc) in old.chars().zip(new.chars()) {
-        if oc != nc {
-            break;
-        }
-        prefix += oc.len_utf8();
-    }
-
-    let old_rem = &old[prefix..];
-    let new_rem = &new[prefix..];
-    let mut suffix = 0usize;
-    for (oc, nc) in old_rem.chars().rev().zip(new_rem.chars().rev()) {
-        if oc != nc {
-            break;
-        }
-        suffix += oc.len_utf8();
-    }
-
-    let old_end = old.len() - suffix;
-    let new_end = new.len() - suffix;
-
+    let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
     let mut atoms = Vec::new();
-    if old_end > prefix {
-        atoms.push(Atom::delete(prefix, &old[prefix..old_end]));
-    }
-    if new_end > prefix {
-        atoms.push(Atom::insert(prefix, &new[prefix..new_end]));
+    let (mut line, mut line_at) = (0, 0);
+    for (o, n) in diff_runs(&old_lines, &new_lines) {
+        // What is before this place already reads as in `new`.
+        line_at += new_lines[line..n.start].iter().map(|l| l.len()).sum::<usize>();
+        line = n.start;
+        let (from, to) = (old_lines[o].concat(), new_lines[n].concat());
+        let mut from: Vec<char> = from.chars().collect();
+        let mut to: Vec<char> = to.chars().collect();
+        let prefix = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+        let mut at = line_at + from.drain(..prefix).map(char::len_utf8).sum::<usize>();
+        to.drain(..prefix);
+        let suffix = from.iter().rev().zip(to.iter().rev()).take_while(|(a, b)| a == b).count();
+        from.truncate(from.len() - suffix);
+        to.truncate(to.len() - suffix);
+        // Text only added or only removed is one place.
+        let places = match from.is_empty() || to.is_empty() {
+            true => vec![(0..from.len(), 0..to.len())],
+            false => diff_runs(&from, &to),
+        };
+        let mut done = 0;
+        for (a, b) in places {
+            at += to[done..b.start].iter().map(|c| c.len_utf8()).sum::<usize>();
+            done = b.start;
+            if !a.is_empty() {
+                atoms.push(Atom::delete(at, from[a].iter().collect::<String>()));
+            }
+            if !b.is_empty() {
+                atoms.push(Atom::insert(at, to[b].iter().collect::<String>()));
+            }
+        }
     }
     atoms
+}
+
+/// Of [`diff_to_atoms`]' atoms: what they delete, as ranges of the old text, and what they
+/// insert, as ranges of the new one.
+fn changed_ranges(atoms: &[Atom]) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let (mut deleted, mut inserted) = (Vec::new(), Vec::new());
+    // Bytes inserted and deleted before the atom, which sits at its place in the new text.
+    let (mut added, mut removed) = (0, 0);
+    for atom in atoms {
+        let len = atom.byte_len();
+        match atom.kind {
+            AtomKind::Delete => {
+                let at = atom.position + removed - added;
+                deleted.push(at..at + len);
+                removed += len;
+            }
+            AtomKind::Insert => {
+                inserted.push(atom.position..atom.position + len);
+                added += len;
+            }
+        }
+    }
+    (deleted, inserted)
 }
 
 /// Computes minimal char-indexed delete/insert atoms transforming `old` into
@@ -690,24 +783,19 @@ impl JupiterClient {
             };
         }
 
-        // If `server_source` matches our pre-join baseline OR any unacked snapshot from
-        // before a kick, no remote peer diverged — simply emit the remaining delta so
-        // pre-kick edits are never duplicated and the user's caret stays completely still.
-        let matches_known_local_snapshot =
-            server_source == base || candidate_bases.iter().any(|b| b == &server_source);
-        if matches_known_local_snapshot {
-            let pending_op = self.local_edit(&local_text);
-            return OpenedResult {
-                text: local_text,
-                cursor_atoms: Vec::new(),
-                pending_op,
-                editor_text_changed: false,
-            };
-        }
-
-        // A peer concurrently modified the script while we were joining/reopening.
+        // The server may hold any of our unacked pre-kick edits, and a peer's besides: merge
+        // over the snapshot closest to its text, so what it kept is not sent twice. A snapshot
+        // whose typing the server lacks comes last: that text was dropped rather than deleted.
+        let distance = |known: &String| -> (bool, usize) {
+            let (_, typed) = changed_ranges(&diff_to_atoms(&base, known));
+            let theirs = diff_to_atoms(known, &server_source);
+            let (gone, _) = changed_ranges(&theirs);
+            let lacks = typed.iter().any(|t| gone.iter().any(|g| g.start < t.end && t.start < g.end));
+            (lacks, theirs.iter().map(Atom::byte_len).sum())
+        };
+        let base = std::iter::once(&base).chain(&candidate_bases).min_by_key(|b| distance(b)).unwrap_or(&base);
         // 3-way OT merge against `base` (server wins tiebreaks).
-        let (merged, cursor_atoms) = rebase_concurrent_edit(&base, &local_text, &server_source);
+        let (merged, cursor_atoms) = rebase_concurrent_edit(base, &local_text, &server_source);
         let pending_op = self.local_edit(&merged);
         let editor_text_changed = merged != local_text;
         OpenedResult {
@@ -754,6 +842,11 @@ impl JupiterClient {
         self.local_ts = 0;
         self.remote_ts = 0;
         self.outgoing.clear();
+    }
+
+    /// Counts `text`, sent without an answer, among what the server may hold when it opens.
+    pub fn server_may_have(&mut self, text: String) {
+        self.candidate_bases.push(text);
     }
 
     /// Updates the known server baseline while `Joining`/`Reopening` (for example, when an
@@ -1287,6 +1380,50 @@ mod tests {
         let uab = apply_atoms(&apply_atoms(udoc, &ua), &ub_p);
         let uba = apply_atoms(&apply_atoms(udoc, &ub), &ua_p);
         assert_eq!(uab, uba, "Unicode TP1 convergence failed: uab={uab:?} vs uba={uba:?}");
+    }
+
+    #[test]
+    fn edits_at_several_places_merge_without_touching_what_is_between() {
+        let base = "local a = 1\nlocal b = 2\nlocal c = 3\n";
+        let mine = "local a = 10\nlocal b = 2\nlocal c = 30\n";
+        let theirs = "-- top\nlocal a = 1\nlocal b = 2\nlocal c = 3\n-- end\n";
+        let atoms = diff_to_atoms(base, mine);
+        assert_eq!(atoms, vec![Atom::insert(11, "0"), Atom::insert(36, "0")]);
+        assert_eq!(apply_atoms(base, &atoms), mine);
+        let (merged, _) = rebase_concurrent_edit(base, mine, theirs);
+        assert_eq!(merged, "-- top\nlocal a = 10\nlocal b = 2\nlocal c = 30\n-- end\n");
+    }
+
+    #[test]
+    fn a_diff_past_the_edit_limit_still_gives_the_new_text() {
+        let old: String = (0..DIFF_MAX_EDITS).map(|i| format!("a{i}\n")).collect();
+        let new: String = (0..DIFF_MAX_EDITS).map(|i| format!("é{i}\n")).collect();
+        assert_eq!(apply_atoms(&old, &diff_to_atoms(&old, &new)), new);
+    }
+
+    #[test]
+    fn rejoining_does_not_repeat_what_the_server_kept_under_a_peers_edit() {
+        let mut client = JupiterClient::new_joining(1, "g".into(), "return x\n".into());
+        client.on_opened("return x\n".into());
+        client.local_edit("return x + 1\n").unwrap();
+        client.on_kicked(None);
+        client.begin_rejoin(2);
+        let opened = client.on_opened_with_rebase("-- peer\nreturn x + 1\n".into());
+        assert_eq!(opened.text, "-- peer\nreturn x + 1\n");
+        assert!(opened.pending_op.is_none());
+    }
+
+    #[test]
+    fn rejoining_sends_dropped_typing_again_when_a_peer_deleted_the_same_text() {
+        let mut client = JupiterClient::new_joining(1, "g".into(), "one two\n".into());
+        client.on_opened("one two\n".into());
+        client.local_edit("Xone two\n").unwrap();
+        client.local_edit("Xone \n").unwrap();
+        client.on_kicked(None);
+        client.begin_rejoin(2);
+        // Neither edit was kept, but a peer removed "two" as well.
+        let opened = client.on_opened_with_rebase("one !\n".into());
+        assert_eq!(opened.text, "Xone !\n");
     }
 
     #[test]

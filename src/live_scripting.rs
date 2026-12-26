@@ -7,19 +7,28 @@
 //! - `Open` (active Jupiter OT `SendOperation` session),
 //! - `Reopening` (backoff after `KickFromEdit`/`FailedToOpen` or waiting for an in-flight
 //!   atomic commit to drain before sending `BeginEdit`).
+//!
+//! A local edit the server has not taken always sits in a session: one whose tab closed or
+//! whose atomic update was refused stays in `ot_sessions` without a tab until
+//! [`LiveScriptingState::run_sessions`] has seen the server take it.
 
 use rbx_types::Ref;
+use rustudio_core::mech::{LIVE_SCRIPT_ACK_WAIT_S, LIVE_SCRIPT_JOIN_TRIES, LIVE_SCRIPT_JOIN_WAIT_S};
 use rustudio_core::time::{Duration, Instant};
 use rustudio_net::jupiter::{
     Atom, JupiterClient, JupiterOp, OpenedResult, OtSessionState, Timestamps,
     rebase_concurrent_edit,
 };
-use std::collections::HashMap;
+use rustudio_net::replicator::PropValue;
+use std::collections::{HashMap, HashSet};
 
 /// An in-flight `LiveScriptingService.SendAtomicOperation` request.
 #[derive(Clone, Debug)]
 pub struct PendingAtomicCommit {
     pub server_id: u64,
+    /// The script and its `ScriptGuid` (automatic updates only), to send the text again
+    /// through a session when the server does not take it.
+    pub script: Option<(Ref, String)>,
     pub sent_at: Instant,
     /// Server source snapshot used for the compare-and-set MD5 precondition.
     pub base: String,
@@ -45,12 +54,10 @@ pub struct BeginEditPlan {
 pub struct CloseTabPlan {
     /// If `Some(sid)`, transmit `LiveScriptingService.EndEdit(sid)`.
     /// Omitted when the session was already kicked/never sent `BeginEdit`.
+    /// Also omitted while the session still has an edit to deliver: `run_sessions` ends it.
     pub send_end_edit: Option<i32>,
     /// If `Some((guid, ts))`, broadcast empty cursor payload to clear our peer cursor.
     pub clear_cursor: Option<(String, Timestamps)>,
-    /// If the tab closed while `Joining`/`Reopening` with unsynced local edits,
-    /// `(script_guid, unsynced_text)` so caller can flush via atomic update after `EndEdit`.
-    pub pending_unsynced_edit: Option<(String, String)>,
 }
 
 /// Action planned for a local `LiveOp::Source` edit in Live Scripting mode.
@@ -131,12 +138,9 @@ pub enum AtomicResponseOutcome {
         request: i64,
         guid: String,
     },
-    /// Live auto atomic update conflicted, but an OT session is now open/joining/reopening for
-    /// this script and will reconcile via `BeginEdit` / `OpenedWithSource`.
-    DeferredToOtSession {
-        server_id: u64,
-        deferred_server_source: Option<String>,
-    },
+    /// Live auto atomic update was rejected, and the OT session of this script (its tab's, or
+    /// one without a tab made for this) will reconcile via `BeginEdit` / `OpenedWithSource`.
+    DeferredToOtSession { server_id: u64 },
     /// Live auto atomic update was rejected and cannot be retried automatically.
     RejectedLiveAuto {
         server_id: u64,
@@ -177,6 +181,13 @@ pub struct LiveScriptingState {
     pub ot_retry_after: HashMap<Ref, Instant>,
     /// Latest local edit coalesced while an atomic commit for `server_id` is in flight.
     pub pending_atomic_sources: HashMap<u64, String>,
+    /// Sessions that go on without a tab until the server has their text, and how many times
+    /// each was joined for that.
+    pub tabless: HashMap<Ref, u32>,
+    /// Server `ChangeProperty("Source")` texts a session has not reached: its tab may close
+    /// before the operation that brings them. With the `session_id` they came in: what a later
+    /// one opens with is newer.
+    pub unreached_sources: HashMap<Ref, (i32, String)>,
     /// Latest server `ChangeProperty("Source")` observed while an atomic commit was in flight.
     pub deferred_server_sources: HashMap<u64, String>,
 }
@@ -198,6 +209,8 @@ impl LiveScriptingState {
             next_ot_session_id: 1,
             ot_retry_after: HashMap::new(),
             pending_atomic_sources: HashMap::new(),
+            tabless: HashMap::new(),
+            unreached_sources: HashMap::new(),
             deferred_server_sources: HashMap::new(),
         }
     }
@@ -216,8 +229,29 @@ impl LiveScriptingState {
         self.ot_sessions.get(&reference)
     }
 
+    /// Whether an open tab has a session.
     pub fn has_ot_session(&self, reference: Ref) -> bool {
-        self.ot_sessions.contains_key(&reference)
+        self.ot_sessions.contains_key(&reference) && !self.tabless.contains_key(&reference)
+    }
+
+    /// Whether any open tab has a session.
+    pub fn has_tab_sessions(&self) -> bool {
+        self.ot_sessions.keys().any(|r| !self.tabless.contains_key(r))
+    }
+
+    /// The scripts with typed text that never left (not the ones only waiting for an answer).
+    pub fn unsent_scripts(&self) -> HashSet<Ref> {
+        let waiting = self
+            .ot_sessions
+            .iter()
+            .filter(|(_, c)| c.has_unconfirmed_edits() && !c.is_open())
+            .map(|(&r, _)| r);
+        let queued = self
+            .script_commits
+            .values()
+            .filter(|c| self.pending_atomic_sources.contains_key(&c.server_id))
+            .filter_map(|c| c.script.as_ref().map(|(r, _)| *r));
+        waiting.chain(queued).collect()
     }
 
     pub fn has_open_ot_session(&self, reference: Ref) -> bool {
@@ -263,6 +297,7 @@ impl LiveScriptingState {
             request,
             PendingAtomicCommit {
                 server_id,
+                script: None,
                 sent_at: now,
                 base,
                 text,
@@ -286,6 +321,7 @@ impl LiveScriptingState {
         confirmed_server_source: Option<&str>,
         now: Instant,
     ) -> Option<BeginEditPlan> {
+        self.tabless.remove(&reference);
         if let Some(state) = self.ot_sessions.get(&reference).map(|c| c.state) {
             match state {
                 OtSessionState::Joining | OtSessionState::Open => return None,
@@ -360,35 +396,123 @@ impl LiveScriptingState {
         }
     }
 
-    /// Closes an open script tab's OT session (if any).
+    /// Closes an open script tab's OT session (if any). One with an edit the server has not
+    /// taken, or a server text it has not reached, goes on without the tab.
     pub fn close_tab(&mut self, reference: Ref) -> CloseTabPlan {
-        self.ot_retry_after.remove(&reference);
-        let Some(client) = self.ot_sessions.remove(&reference) else {
-            return CloseTabPlan {
-                send_end_edit: None,
-                clear_cursor: None,
-                pending_unsynced_edit: None,
-            };
-        };
-        let send_end_edit = match client.state {
-            OtSessionState::Joining | OtSessionState::Open => {
-                self.ot_by_session_id.remove(&client.session_id);
-                Some(client.session_id)
-            }
-            OtSessionState::Reopening => None,
+        let Some(client) = self.ot_sessions.get(&reference) else {
+            return CloseTabPlan { send_end_edit: None, clear_cursor: None };
         };
         let clear_cursor = client
             .is_open()
             .then(|| (client.script_guid.clone(), client.timestamps()));
-        let pending_unsynced_edit = client
-            .pending_local_text
-            .filter(|t| t != &client.server_text)
-            .map(|t| (client.script_guid.clone(), t));
-        CloseTabPlan {
-            send_end_edit,
-            clear_cursor,
-            pending_unsynced_edit,
+        if client.has_unconfirmed_edits() || self.unreached_sources.contains_key(&reference) {
+            if client.is_open() {
+                self.ot_retry_after.remove(&reference);
+            }
+            self.tabless.insert(reference, 0);
+            return CloseTabPlan { send_end_edit: None, clear_cursor };
         }
+        CloseTabPlan { send_end_edit: self.end_session(reference), clear_cursor }
+    }
+
+    /// Forgets a session; `Some(sid)` when the server must be told with `EndEdit`.
+    fn end_session(&mut self, reference: Ref) -> Option<i32> {
+        self.tabless.remove(&reference);
+        self.ot_retry_after.remove(&reference);
+        self.unreached_sources.remove(&reference);
+        let client = self.ot_sessions.remove(&reference)?;
+        self.ot_by_session_id.remove(&client.session_id);
+        (!client.is_reopening()).then_some(client.session_id)
+    }
+
+    /// Has a session without a tab deliver `text`, typed over `base`, once it learns what the
+    /// server has. False when the script is gone.
+    fn deliver_by_session(&mut self, script: Option<(Ref, String)>, base: String, text: String) -> bool {
+        let Some((reference, guid)) = script else { return false };
+        let client = JupiterClient::new_waiting_to_join(guid, base, Some(text));
+        self.ot_sessions.insert(reference, client);
+        self.tabless.insert(reference, 0);
+        true
+    }
+
+    /// Keeps a server text the session of `reference` has not reached, if it has not.
+    fn note_unreached(&mut self, reference: Ref, source: Option<String>) {
+        let (Some(client), Some(source)) = (self.ot_sessions.get(&reference), source) else { return };
+        if client.server_text == source {
+            self.unreached_sources.remove(&reference);
+        } else {
+            self.unreached_sources.insert(reference, (client.session_id, source));
+        }
+    }
+
+    /// Moves on, each frame, the sessions no drawn tab moves (a closed tab, or one behind
+    /// another): rejoins them, and ends those without a tab once the server has their text.
+    /// `send` queues a `LiveScriptingService` event. Returns the scripts whose edits the
+    /// server keeps refusing: they wait for the next edit or for the tab to open.
+    pub fn run_sessions(
+        &mut self,
+        now: Instant,
+        mut send: impl FnMut(&'static str, Vec<PropValue>) -> Result<(), String>,
+    ) -> Vec<Ref> {
+        use rustudio_net::scripts::{begin_edit, client_configuration, end_edit};
+        let mut refused = Vec::new();
+        let committing: HashSet<Ref> = self
+            .script_commits
+            .values()
+            .filter_map(|c| c.script.as_ref().map(|(r, _)| *r))
+            .collect();
+        for reference in self.ot_sessions.keys().copied().collect::<Vec<_>>() {
+            let tabless = self.tabless.contains_key(&reference);
+            let Some(client) = self.ot_sessions.get_mut(&reference) else { continue };
+            let wait = match client.state {
+                OtSessionState::Open if !tabless => continue,
+                OtSessionState::Open
+                    if client.has_unconfirmed_edits() || self.unreached_sources.contains_key(&reference) =>
+                {
+                    LIVE_SCRIPT_ACK_WAIT_S
+                }
+                OtSessionState::Joining => LIVE_SCRIPT_JOIN_WAIT_S,
+                OtSessionState::Reopening => 0.0,
+                OtSessionState::Open => {
+                    if let Some(sid) = self.end_session(reference) {
+                        let _ = send("EndEdit", end_edit(i64::from(sid)));
+                    }
+                    continue;
+                }
+            };
+            let deadline = *self.ot_retry_after.entry(reference).or_insert(now + Duration::from_secs_f32(wait));
+            if now < deadline || committing.contains(&reference) {
+                continue;
+            }
+            if let Some(joins) = self.tabless.get_mut(&reference) {
+                if *joins == LIVE_SCRIPT_JOIN_TRIES {
+                    refused.push(reference);
+                }
+                *joins = joins.saturating_add(1);
+                if *joins > LIVE_SCRIPT_JOIN_TRIES {
+                    continue;
+                }
+            }
+            if !client.is_reopening() {
+                // No answer: join again, which shows what the server has.
+                self.ot_by_session_id.remove(&client.session_id);
+                let _ = send("EndEdit", end_edit(i64::from(client.session_id)));
+                client.on_kicked(None);
+            }
+            let sid = self.next_ot_session_id;
+            self.next_ot_session_id = sid.saturating_add(1).max(1);
+            client.begin_rejoin(sid);
+            let begin = begin_edit(i64::from(sid), &client.script_guid);
+            self.ot_by_session_id.insert(sid, reference);
+            self.ot_retry_after.remove(&reference);
+            let configured = self.configuration_sent
+                || send("LiveEditingClientConfiguration", vec![client_configuration()]).is_ok();
+            self.configuration_sent = configured;
+            if !configured || send("BeginEdit", begin).is_err() {
+                self.rollback_begin_edit(reference, sid, now);
+            }
+        }
+        refused
     }
 
     /// Plans how to synchronize a local `LiveOp::Source` edit in Live Scripting mode.
@@ -408,6 +532,9 @@ impl LiveScriptingState {
         now: Instant,
     ) -> LocalSourceAction {
         if let Some(r) = reference {
+            if let Some(joins) = self.tabless.get_mut(&r) {
+                *joins = 0;
+            }
             if let Some(client) = self.ot_sessions.get_mut(&r) {
                 return match client.state {
                     OtSessionState::Open => {
@@ -450,6 +577,7 @@ impl LiveScriptingState {
                         request,
                         PendingAtomicCommit {
                             server_id,
+                            script: reference.map(|r| (r, guid.to_string())),
                             sent_at: now,
                             base: base.to_string(),
                             text: text.to_string(),
@@ -473,9 +601,13 @@ impl LiveScriptingState {
         }
     }
 
-    /// Reverts a queued `SendAtomicOperation` if the transport failed to enqueue it.
+    /// Reverts a queued `SendAtomicOperation` if the transport failed to enqueue it. The text
+    /// waits for a session, so it still counts as unconfirmed.
     pub fn rollback_atomic_send(&mut self, request: i64) {
-        self.script_commits.remove(&request);
+        if let Some(commit) = self.script_commits.remove(&request) {
+            let text = self.pending_atomic_sources.remove(&commit.server_id).unwrap_or(commit.text);
+            self.deliver_by_session(commit.script, commit.base, text);
+        }
     }
 
     /// Handles a transport failure when sending `LiveScriptingService.SendOperation`.
@@ -503,6 +635,9 @@ impl LiveScriptingState {
             return None;
         }
         self.ot_retry_after.remove(&script_ref);
+        if self.unreached_sources.get(&script_ref).is_some_and(|(id, s)| *id != sid || *s == server_source) {
+            self.unreached_sources.remove(&script_ref);
+        }
         let opened = client.on_opened_with_rebase(server_source.clone());
         Some(OpenedScriptAction {
             script_ref,
@@ -525,6 +660,9 @@ impl LiveScriptingState {
         }
         let old_text = client.text.clone();
         let (new_text, transformed_atoms) = client.receive_remote(remote_op);
+        if self.unreached_sources.get(&script_ref).is_some_and(|(_, s)| *s == client.server_text) {
+            self.unreached_sources.remove(&script_ref);
+        }
         let changed = !transformed_atoms.is_empty() || new_text != old_text;
         Some(RemoteOpAction {
             script_ref,
@@ -579,6 +717,23 @@ impl LiveScriptingState {
         match (status, commit.is_live_auto) {
             (0, true) => {
                 let confirmed_text = commit.text;
+                // A peer's change that arrived after this update was taken: the property is
+                // not sent again, so a session fetches it (the order is an estimate).
+                let changed_since =
+                    deferred_server.is_some_and(|s| s != commit.base && s != confirmed_text);
+                if !ot_owns_script && changed_since {
+                    let text = self
+                        .pending_atomic_sources
+                        .remove(&commit.server_id)
+                        .unwrap_or_else(|| confirmed_text.clone());
+                    self.deliver_by_session(commit.script, confirmed_text.clone(), text);
+                    return Some(AtomicResponseOutcome::Confirmed {
+                        server_id: commit.server_id,
+                        text: confirmed_text,
+                        is_live_auto: true,
+                        follow_up: None,
+                    });
+                }
                 if let Some(r) = script_ref {
                     if let Some(client) = self.ot_sessions.get_mut(&r) {
                         client.advance_confirmed_server_text(confirmed_text.clone());
@@ -593,6 +748,7 @@ impl LiveScriptingState {
                                     req,
                                     PendingAtomicCommit {
                                         server_id: commit.server_id,
+                                        script: script_ref.map(|r| (r, guid.to_string())),
                                         sent_at: now,
                                         base: confirmed_text.clone(),
                                         text: next_text.clone(),
@@ -623,34 +779,35 @@ impl LiveScriptingState {
                 is_live_auto: false,
                 follow_up: None,
             }),
-            (2, true) => {
+            (_, true) => {
                 if ot_owns_script {
+                    // The session keeps the text its edits were typed over: moving that to the
+                    // peer's text would make the peer's change look deleted here.
                     self.pending_atomic_sources.remove(&commit.server_id);
-                    if let (Some(r), Some(srv)) = (script_ref, deferred_server.as_ref()) {
-                        if let Some(client) = self.ot_sessions.get_mut(&r) {
-                            client.advance_confirmed_server_text(srv.clone());
-                        }
+                    if let Some(r) = script_ref {
+                        self.note_unreached(r, deferred_server);
                     }
                     return Some(AtomicResponseOutcome::DeferredToOtSession {
                         server_id: commit.server_id,
-                        deferred_server_source: deferred_server,
                     });
                 }
                 let desired = self
                     .pending_atomic_sources
                     .remove(&commit.server_id)
                     .unwrap_or(commit.text);
-                if !commit.retried {
+                if status == 2 && !commit.retried {
                     if let (Some(server_src), Some(guid)) = (deferred_server.as_ref(), guid) {
                         if server_src != &commit.base {
                             let (merged, cursor_atoms) =
                                 rebase_concurrent_edit(&commit.base, &desired, server_src);
+                            // Nothing left to send: a session shows the server's text.
                             if merged == *server_src {
-                                return Some(AtomicResponseOutcome::Confirmed {
+                                self.deliver_by_session(commit.script, commit.base, desired);
+                                if let Some(r) = script_ref {
+                                    self.note_unreached(r, deferred_server);
+                                }
+                                return Some(AtomicResponseOutcome::DeferredToOtSession {
                                     server_id: commit.server_id,
-                                    text: server_src.clone(),
-                                    is_live_auto: true,
-                                    follow_up: None,
                                 });
                             }
                             if let Ok(req) = self.allocate_request_id() {
@@ -658,6 +815,7 @@ impl LiveScriptingState {
                                     req,
                                     PendingAtomicCommit {
                                         server_id: commit.server_id,
+                                        script: commit.script,
                                         sent_at: now,
                                         base: server_src.clone(),
                                         text: merged.clone(),
@@ -678,10 +836,18 @@ impl LiveScriptingState {
                         }
                     }
                 }
+                if self.deliver_by_session(commit.script, commit.base, desired) {
+                    if let Some(r) = script_ref {
+                        self.note_unreached(r, deferred_server);
+                    }
+                    return Some(AtomicResponseOutcome::DeferredToOtSession {
+                        server_id: commit.server_id,
+                    });
+                }
                 Some(AtomicResponseOutcome::RejectedLiveAuto {
                     server_id: commit.server_id,
                     deferred_server_source: deferred_server,
-                    concurrent_conflict: true,
+                    concurrent_conflict: status == 2,
                 })
             }
             (2, false) => Some(AtomicResponseOutcome::RejectedDraft {
@@ -689,14 +855,6 @@ impl LiveScriptingState {
                 deferred_server_source: deferred_server,
                 conflict: true,
             }),
-            (_, true) => {
-                self.pending_atomic_sources.remove(&commit.server_id);
-                Some(AtomicResponseOutcome::RejectedLiveAuto {
-                    server_id: commit.server_id,
-                    deferred_server_source: deferred_server,
-                    concurrent_conflict: false,
-                })
-            }
             (_, false) => Some(AtomicResponseOutcome::RejectedDraft {
                 server_id: commit.server_id,
                 deferred_server_source: deferred_server,
@@ -713,7 +871,8 @@ impl LiveScriptingState {
         reference: Option<Ref>,
         source: &str,
     ) -> bool {
-        if reference.is_some_and(|r| self.ot_sessions.contains_key(&r)) {
+        if let Some(r) = reference.filter(|r| self.ot_sessions.contains_key(r)) {
+            self.note_unreached(r, Some(source.to_string()));
             return false;
         }
         if self.has_commit_in_flight(server_id) {
@@ -759,9 +918,19 @@ impl LiveScriptingState {
         let mut out = Vec::with_capacity(expired_reqs.len());
         for req in expired_reqs {
             if let Some(commit) = self.script_commits.remove(&req) {
-                self.pending_atomic_sources.remove(&commit.server_id);
-                let deferred_server_source =
+                let pending = self.pending_atomic_sources.remove(&commit.server_id);
+                let mut deferred_server_source =
                     self.deferred_server_sources.remove(&commit.server_id);
+                if let Some((r, guid)) = commit.script {
+                    if !self.ot_sessions.contains_key(&r) {
+                        let text = pending.unwrap_or_else(|| commit.text.clone());
+                        self.deliver_by_session(Some((r, guid)), commit.base, text);
+                    }
+                    if let Some(client) = self.ot_sessions.get_mut(&r) {
+                        client.server_may_have(commit.text);
+                    }
+                    self.note_unreached(r, deferred_server_source.take());
+                }
                 out.push(TimedOutCommit {
                     server_id: commit.server_id,
                     is_live_auto: commit.is_live_auto,
@@ -772,6 +941,9 @@ impl LiveScriptingState {
         out
     }
 }
+
+#[cfg(test)]
+mod sim;
 
 #[cfg(test)]
 mod tests {
@@ -943,18 +1115,16 @@ mod tests {
             other => panic!("expected RebaseAndRetry, got {other:?}"),
         };
 
-        // 4. If even the retry conflicts (status=2), must NOT loop infinitely!
+        // 4. If even the retry conflicts (status=2), must NOT loop infinitely, nor drop the
+        // text (#347): a session without a tab takes it.
+        let merged = "-- peer comment\nlocal a = 1\nlocal b = 2\nlocal c = 3\n";
         let second = ls
             .on_atomic_update_response(req2, 2, Some(r), Some(guid), now)
             .expect("second response");
-        assert!(matches!(
-            second,
-            AtomicResponseOutcome::RejectedLiveAuto {
-                concurrent_conflict: true,
-                ..
-            }
-        ));
+        assert!(matches!(second, AtomicResponseOutcome::DeferredToOtSession { .. }));
         assert!(!ls.has_commit_in_flight(server_id));
+        assert_eq!(ls.ot_session(r).unwrap().effective_local_text(), merged);
+        assert!(ls.unsent_scripts().contains(&r));
     }
 
     #[test]

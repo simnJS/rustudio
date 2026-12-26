@@ -105,9 +105,17 @@ fn lacking(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
         };
         found.push((crate::live_sync::path(doc, r), note.to_string()));
     }
+    found.extend(unsent_scripts(doc, live).into_iter().map(|path| (path, "script edits not sent yet".into())));
     found.sort();
     out.extend(found.into_iter().map(|(path, note)| format!("{path}: {note}")));
     out
+}
+
+/// The scripts with typed text that never left for the server. One only waiting for its answer
+/// (every edit, for a round trip) is not listed.
+pub(super) fn unsent_scripts(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
+    let unsent = live.live_scripting.unsent_scripts();
+    unsent.into_iter().filter(|r| doc.dom.get_by_ref(*r).is_some()).map(|r| crate::live_sync::path(doc, r)).collect()
 }
 
 /// The decision, from what is known (kept apart for the tests).

@@ -2648,7 +2648,7 @@ impl Editor {
         let close = live.live_scripting.close_tab(reference);
         if close.send_end_edit.is_some()
             || close.clear_cursor.is_some()
-            || close.pending_unsynced_edit.is_some()
+            || live.live_scripting.tabless.contains_key(&reference)
         {
             live.remote_cursors.remove(&reference);
             live.last_remote_cursor_sent.remove(&reference);
@@ -2671,45 +2671,6 @@ impl Editor {
                     rustudio_net::scripts::end_edit(i64::from(sid)),
                 );
             }
-            if let (Some(service), Some(server_id), Some((script_guid, pending_text))) = (
-                live.script_service,
-                live.model.server_id(reference),
-                close.pending_unsynced_edit,
-            ) {
-                let base = live.drafts.source(server_id).map(str::to_string);
-                if let crate::live_scripting::LocalSourceAction::SendAtomic {
-                    request,
-                    guid,
-                    base,
-                    text,
-                } = live.live_scripting.plan_local_source_edit(
-                    None,
-                    server_id,
-                    Some(&script_guid),
-                    &pending_text,
-                    base.as_deref(),
-                    true,
-                    rustudio_core::time::Instant::now(),
-                ) {
-                    if Self::ensure_live_scripting_config_sent(live).is_ok() {
-                        let args = rustudio_net::scripts::replace(request, &guid, &base, &text);
-                        if live
-                            .session
-                            .send_event(
-                                service,
-                                "LiveScriptingService".into(),
-                                "SendAtomicOperation".into(),
-                                args,
-                            )
-                            .is_err()
-                        {
-                            live.live_scripting.rollback_atomic_send(request);
-                        }
-                    } else {
-                        live.live_scripting.rollback_atomic_send(request);
-                    }
-                }
-            }
         }
         if let Some(g) = guid {
             if live.vc_editing_scripts.remove(&g) {
@@ -2723,7 +2684,7 @@ impl Editor {
                 }
             }
         }
-        if live.live_scripting.ot_sessions.is_empty() && live.vc_editing_scripts.is_empty() {
+        if !live.live_scripting.has_tab_sessions() && live.vc_editing_scripts.is_empty() {
             Self::send_collab_status(live, 1);
         }
     }
@@ -3569,22 +3530,23 @@ impl Editor {
         let window = live.unconfirmed_window();
         let recent_owned = live.sent.recent(std::time::Instant::now(), window);
         let recent: Vec<&String> = recent_owned.iter().collect();
-        if live.unsynced.is_empty() && recent.is_empty() { return; }
+        let unsent: Vec<String> = live_status::unsent_scripts(&self.game.doc, live).into_iter().map(|path| format!("edits to {path}")).collect();
+        let never: Vec<&String> = live.unsynced.iter().map(|u| &u.message).chain(&unsent).collect();
+        if never.is_empty() && recent.is_empty() { return; }
         let list = |items: &[&String]| {
             let mut text = items.iter().take(12).map(|l| format!("\n  • {l}")).collect::<String>();
             if items.len() > 12 { text += &format!("\n  … and {} more (all in the log)", items.len() - 12); }
             text
         };
         let mut message = String::from("Team Create disconnected. Your local copy still has every edit; the server may not.");
-        if !live.unsynced.is_empty() {
-            let items: Vec<&String> = live.unsynced.iter().map(|u| &u.message).collect();
-            message += &format!("\n{} local edit(s) never reached the server:{}", items.len(), list(&items));
+        if !never.is_empty() {
+            message += &format!("\n{} local edit(s) never reached the server:{}", never.len(), list(&never));
         }
         if !recent.is_empty() {
             message += &format!("\n{} edit(s) sent in the last {} s before the disconnect may not have been applied:{}", recent.len(), window.as_secs(), list(&recent));
         }
         message += "\nKeep a local copy (File > Save As), then reopen the live place and compare.";
-        for label in live.unsynced.iter().map(|u| &u.message).chain(recent.iter().copied()) { log::warn!("Team Create edit possibly not on the server (place={}): {label}", live.place); }
+        for label in never.iter().chain(&recent) { log::warn!("Team Create edit possibly not on the server (place={}): {label}", live.place); }
         self.error(message);
     }
 
@@ -3943,11 +3905,7 @@ impl Editor {
                                                     live.live_scripting.rollback_atomic_send(retry_req);
                                                 }
                                             }
-                                            O::DeferredToOtSession { server_id, deferred_server_source } => {
-                                                if let Some(srv) = deferred_server_source {
-                                                    live.drafts.receive(server_id, srv);
-                                                }
-                                            }
+                                            O::DeferredToOtSession { .. } => {}
                                             O::RejectedLiveAuto { server_id, deferred_server_source, concurrent_conflict } => {
                                                 if let Some(srv) = deferred_server_source {
                                                     live.drafts.receive(server_id, srv);
@@ -4875,6 +4833,18 @@ impl Editor {
             }
             if !timed.is_live_auto {
                 self.warn("The server has not confirmed the script commit; the local draft is retained");
+            }
+        }
+        if let Some(service) = live.script_service {
+            let session = &live.session;
+            let refused = live.live_scripting.run_sessions(rustudio_core::time::Instant::now(), |name, args| {
+                session
+                    .send_event(service, "LiveScriptingService".into(), name.into(), args)
+                    .map_err(|e| e.to_string())
+            });
+            for reference in refused {
+                let path = crate::live_sync::path(&self.game.doc, reference);
+                self.warn(format!("Live Scripting: the server does not take the edits to {path}; they are only in this window. Open the script to try again"));
             }
         }
         if let Err(error)=live.drafts.flush_due() {self.warn(error);}

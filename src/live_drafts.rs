@@ -50,7 +50,7 @@ impl DraftStore {
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn new(root: PathBuf) -> Self {
+    pub(crate) fn new(root: PathBuf) -> Self {
         let existing = match std::fs::read_dir(&root) {
             Ok(entries) => {
                 let mut set = HashSet::new();
