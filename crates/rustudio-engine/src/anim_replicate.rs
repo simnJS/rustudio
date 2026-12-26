@@ -858,6 +858,9 @@ mod tests {
             local wire = Instance.new("ObjectValue", output); wire.Name = "Pose"; wire.Value = source
             a.AnimationId = provider:RegisterAnimationClip(g)
             local t = animator:LoadAnimation(a)
+            -- (on a busy computer the first clip can use up the load budget
+            -- of this step: the graph then loads in the next one)
+            animator:StepAnimations(0)
             apply(t, "rbxtemp://clip/999")
             assert(t:GetParameter("Rate") == 1)
             defer(t, a.AnimationId)
