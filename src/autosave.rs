@@ -1920,6 +1920,9 @@ pub fn mark_entry_dismissed(root: &Path, entry: &RecoveryEntry) {
         if let Some(mut meta) = entry.meta.clone() {
             if is_safe_entry_id(&meta.id) {
                 meta.dismissed = true;
+                // Its session is over. This write would make a process that
+                // got its id since look like the owner.
+                meta.pid = 0;
                 if let Ok(json) = serde_json::to_vec_pretty(&meta) {
                     let _ = atomic_write_file(&meta_path(root, &meta.id), &json);
                 }
@@ -1943,17 +1946,15 @@ fn clean_stale_temps(dir: &Path) {
         let Some(rest) = s.strip_prefix(".tmp-") else {
             continue;
         };
+        let Ok(written) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
         let pid_dead = rest
             .split('-')
             .next()
             .and_then(|p| p.parse::<u32>().ok())
-            .is_some_and(|pid| pid != std::process::id() && !rustudio_core::platform::process_alive(pid));
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|m| m.elapsed().ok())
-            .is_some_and(|age| age.as_secs() > STALE_TMP_SECS);
+            .is_some_and(|pid| !rustudio_core::platform::session_alive(pid, written));
+        let old = written.elapsed().is_ok_and(|age| age.as_secs() > STALE_TMP_SECS);
         if pid_dead || old {
             let _ = std::fs::remove_file(entry.path());
         }
@@ -2004,7 +2005,11 @@ pub fn scan_and_clean_dir(root: &Path, current_active_id: Option<&str>) -> Vec<R
                 continue;
             }
             let is_current_session = current_active_id == Some(meta.id.as_str());
-            let owner_alive = is_current_session || rustudio_core::platform::process_alive(meta.pid);
+            // The owner was running when it last wrote its metadata file.
+            let owner_alive = is_current_session
+                || std::fs::metadata(&mp)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|written| rustudio_core::platform::session_alive(meta.pid, written));
 
             // Prune expired dismissed entries whose owner is dead.
             if meta.dismissed
@@ -2175,6 +2180,7 @@ fn format_local_timestamp(unix: u64) -> String {
 mod tests {
     use super::*;
     use rbx_dom_weak::types::Variant;
+    use std::time::SystemTime;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2280,6 +2286,64 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert!(all[0].owner_alive);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The id of a crashed session, given since to another process (#360).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_reused_pid_does_not_hide_a_recovery() {
+        let dir = temp_dir("reused_pid");
+        let (dom, roots) = sample_doc_with_part("LostPart").save_snapshot();
+        let mut other = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        // Process 1 is another user's, and it was there before any session.
+        for (id, pid) in [("reused", other.id()), ("system", 1)] {
+            let meta = RecoveryMeta {
+                version: META_VERSION,
+                id: id.into(),
+                pid,
+                file_name: format!("{id}_AutoRecovery.rbxl"),
+                title: format!("{id}.rbxl"),
+                kind: "place".into(),
+                original_path: None,
+                cloud: None,
+                project_file: None,
+                saved_at_unix: now_unix_secs(),
+                revision: 1,
+                instance_count: 0,
+                byte_size: 0,
+                dismissed: false,
+            };
+            let (dp, mp) = (dir.join(&meta.file_name), meta_path(&dir, id));
+            write_autosave_snapshot(&dom, &roots, meta, &dp, &mp).unwrap();
+        }
+        let ids = |st: &AutoSaveState| {
+            let mut ids: Vec<String> = st.pending_recoveries.iter().filter_map(|e| Some(e.id()?.to_string())).collect();
+            ids.sort();
+            ids
+        };
+
+        // Written while the other process runs: a sibling session's.
+        // SAFETY: getuid has no preconditions.
+        let system: &[&str] = if unsafe { libc::getuid() } == 0 { &[] } else { &["system"] };
+        assert_eq!(ids(&AutoSaveState::with_dir(dir.clone(), true)), system);
+
+        // Written an hour before that process started: a dead session's.
+        let mp = meta_path(&dir, "reused");
+        let file = std::fs::File::options().write(true).open(&mp).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        let st = AutoSaveState::with_dir(dir.clone(), true);
+        assert!(st.recovery_prompt_open);
+        assert!(ids(&st).contains(&"reused".to_string()));
+
+        // Kept for later, it doesn't become the other process's.
+        let entry = st.pending_recoveries.iter().find(|e| e.id() == Some("reused")).unwrap();
+        mark_entry_dismissed(&dir, entry);
+        let all = scan_and_clean_dir(&dir, None);
+        assert!(all.iter().any(|e| e.id() == Some("reused") && e.dismissed && !e.owner_alive));
+
+        let _ = other.kill();
+        let _ = other.wait();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
