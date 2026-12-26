@@ -118,7 +118,6 @@ pub static WITHOUT_EFFECT: &[(&str, &str, bool)] = &[
     ("GroundController", "AccelerationLean", false),
     ("GuiObject", "SelectionOrder", false),
     ("HandleAdornment", "AdornCullingMode", false),
-    ("Humanoid", "NameOcclusion", false),
     ("HumanoidDescription", "StaticFacialAnimation", false),
     ("HumanoidDescription", "UseAvatarSettings", false),
     ("HumanoidRigDescription", "ChestRangeMax", false),

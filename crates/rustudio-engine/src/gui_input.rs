@@ -7339,6 +7339,16 @@ impl Gui {
                 char_players.push((ch, team_rgb, display_name));
             }
         }
+        // The viewer's Humanoid decides for every name; without one, each
+        // name's own does (Roblox's Humanoid.NameOcclusion page).
+        let team_of = |ch: Ref| char_players.iter().find(|(c, ..)| *c == ch).and_then(|(_, team, _)| *team);
+        let my_team = local_char.and_then(team_of);
+        let viewer_occlusion = local_char
+            .and_then(|ch| d.find_child(ch, "Humanoid"))
+            .map(|h| super::names::occlusion(d, h));
+        if let Some(sight) = &mut self.name_sight {
+            sight.wanted.clear();
+        }
         let fade_alpha = |dist: f32, max_d: f32| -> f32 {
             if max_d <= 0.0 || !max_d.is_finite() || dist >= max_d {
                 0.0
@@ -7443,6 +7453,12 @@ impl Gui {
                 || center.y > rect.max.y + 120.0
             {
                 continue;
+            }
+            let mode = viewer_occlusion.unwrap_or_else(|| super::names::occlusion(d, hum));
+            if let Some(sight) = &mut self.name_sight {
+                if super::names::occludes(mode, my_team, team_of(model)) && !sight.sees(hum, head) {
+                    continue;
+                }
             }
             let font_size = if cam_dist < 20.0 {
                 24.0

@@ -50,6 +50,8 @@ mod canvas_gpu;
 mod adorn;
 #[path = "gui_textbox.rs"]
 pub mod textbox;
+#[path = "gui_names.rs"]
+mod names;
 
 /// Fast map type for GUI layout readbacks (`AbsolutePosition`/`AbsoluteSize`/etc.).
 pub type GuiLayoutMap = rustc_hash::FxHashMap<Ref, GuiBox>;
@@ -1612,6 +1614,9 @@ pub struct Gui {
     /// nameplates and health bars.
     humanoid_roots: Vec<Ref>,
     humanoid_roots_set: HashSet<Ref>,
+    /// Which overhead names are in the camera's sight (gui_names.rs); None
+    /// until a view casts for them, and then no name is hidden.
+    name_sight: Option<names::NameSight>,
     /// Handle adornments under Workspace (gui_adorn.rs).
     adorn_roots: HashSet<Ref>,
     /// Projected 2D screen bounding boxes of visible adornments drawn this

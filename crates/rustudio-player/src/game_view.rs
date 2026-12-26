@@ -4543,7 +4543,7 @@ impl Game {
             let hide_touch_cursor =
                 direct_touch || (self.touch_mode() && !vm_active && self.input_flip != crate::game::InputFlip::Mouse);
             let studio = self.play_game_input() && self.studio_tool_active(None);
-            let Game { doc, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, .. } = self;
+            let Game { doc, scene, cam, assets, play, gui, game_grab, fixed_dt, show_core_gui, .. } = self;
             let show_core_gui = *show_core_gui;
             gui.hide_core_gui = !show_core_gui;
             // (RUSTUDIO_NO_GUI hides every GUI, to tell GUI from 3D in tests.)
@@ -4557,6 +4557,9 @@ impl Game {
                 gui.topbar_chat = Some(topbar_chat);
                 gui.topbar_inset = topbar_inset;
                 gui.sync_roots(doc);
+                if playing {
+                    gui.sight_names(doc, scene, cam.pos);
+                }
                 gui.draw(
                     &ctx,
                     &gui_painter,
@@ -7822,6 +7825,7 @@ impl Game {
                     let layer = painter.layer_id();
                     let shapes_from = ctx.graphics_mut(|g| g.entry(layer).next_idx());
                     win.gui.sync_roots(&mut win.doc);
+                    win.gui.sight_names(&win.doc, &win.scene, win.cam.pos);
                     win.gui.draw(
                         &ctx,
                         &gui_painter,
