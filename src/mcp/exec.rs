@@ -27,7 +27,7 @@ pub(super) fn req<'a>(a: &'a J, k: &str) -> R<&'a str> {
     s(a, k).ok_or_else(|| format!("missing \"{k}\" (a string)"))
 }
 
-fn num(a: &J, k: &str) -> Option<f64> {
+pub(super) fn num(a: &J, k: &str) -> Option<f64> {
     a.get(k).and_then(|v| v.as_f64())
 }
 
@@ -87,6 +87,7 @@ impl Editor {
                 },
                 Duration::from_secs(40),
             )),
+            "record_view" => self.mcp_record_view(a),
             #[cfg(not(target_arch = "wasm32"))]
             "list_plugins" => Ok(ToolResult::json(&self.plugins.result_json()).into()),
             "team_create_status" => {
@@ -1182,7 +1183,7 @@ impl Editor {
 
     /// Whose view the person has in front in Play. The desktop's docked client
     /// is in front while `datamodel` (what get_tree reads) stays the server's.
-    fn mcp_view(&self) -> Option<&'static str> {
+    pub(super) fn mcp_view(&self) -> Option<&'static str> {
         self.game.play.as_ref()?;
         Some(if self.game.focused_play_client().is_some() { "client" } else { "server" })
     }
@@ -1962,6 +1963,7 @@ impl Editor {
             Op::Shot { save, requested, settled, asked, after, readback } => {
                 self.mcp_poll_shot_web(ctx, save.clone(), requested, settled, *asked, *after, readback)
             }
+            Op::Record(rec) => self.mcp_poll_record(ctx, rec),
             Op::Play { want } => {
                 let playing = self.game.play.is_some();
                 if playing == *want && (!*want || (!self.place_loading() && self.mcp_client_in_view())) {
@@ -2247,6 +2249,11 @@ impl Editor {
             } else {
                 "The screenshot didn't come back"
             }),
+            Op::Record(_) => ToolResult::error(if self.app_suspended {
+                "The recording stopped because Rustudio is in the background; bring Rustudio to the foreground and retry"
+            } else {
+                "The recording didn't finish in time"
+            }),
             Op::Play { want: true } => ToolResult::error(format!("Play didn't start in 2 minutes ({}); read_output may say why", self.mcp_mode())),
             // Nothing steps the session (a hidden window that pauses Play), so
             // it can't see its own deadline: end it as a second Stop would.
@@ -2318,6 +2325,18 @@ impl Editor {
         ))
     }
 
+    /// Whether everything in sight has loaded.
+    pub(super) fn mcp_view_ready(&self) -> bool {
+        self.game.viewport_rect.is_positive()
+            && !self.place_loading()
+            && self.game.draw_cache.waiting.is_empty()
+            && !self.game.draw_cache.has_deferred()
+            && rustudio_core::assets::content_queue_size() == 0
+            && !self.game.assets.busy()
+            && !self.game.textures.decoding()
+            && !self.game.materials_busy()
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn mcp_poll_shot(&mut self, ctx: &egui::Context, save: Option<PathBuf>, requested: &mut bool, settled: &mut bool, asked: Instant, after: u64) -> Option<ToolResult> {
         // Never submit GPU readback / screenshot commands while iOS or Android
@@ -2332,14 +2351,7 @@ impl Editor {
                 ctx.request_repaint();
                 return None;
             }
-            let ready = self.game.viewport_rect.is_positive()
-                && !self.place_loading()
-                && self.game.draw_cache.waiting.is_empty()
-                && !self.game.draw_cache.has_deferred()
-                && rustudio_core::assets::content_queue_size() == 0
-                && !self.game.assets.busy()
-                && !self.game.textures.decoding()
-                && !self.game.materials_busy();
+            let ready = self.mcp_view_ready();
             if !ready && asked.elapsed() < Duration::from_secs(20) {
                 ctx.request_repaint();
                 return None;
@@ -2388,14 +2400,7 @@ impl Editor {
                 ctx.request_repaint();
                 return None;
             }
-            let ready = self.game.viewport_rect.is_positive()
-                && !self.place_loading()
-                && self.game.draw_cache.waiting.is_empty()
-                && !self.game.draw_cache.has_deferred()
-                && rustudio_core::assets::content_queue_size() == 0
-                && !self.game.assets.busy()
-                && !self.game.textures.decoding()
-                && !self.game.materials_busy();
+            let ready = self.mcp_view_ready();
             if !ready && asked.elapsed() < Duration::from_secs(12) {
                 ctx.request_repaint();
                 return None;
