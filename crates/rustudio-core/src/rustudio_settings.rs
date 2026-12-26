@@ -321,6 +321,8 @@ pub const OPTS: &[Opt] = &[
     Opt { key: "grass", cat: "Performance", label: "Grass detail", desc: "Preview only. To change grass for players, set Decoration on Workspace.Terrain and publish.", env: "RUSTUDIO_PERF_GRASS", kind: OptKind::Choice(&[("full", "Full"), ("reduced", "Reduced"), ("off", "Off")]) },
     Opt { key: "bloom", cat: "Performance", label: "Glow effects", desc: "Controls the bloom glow around bright surfaces.", env: "RUSTUDIO_PERF_BLOOM", kind: OptKind::Choice(&[("on", "On"), ("off", "Off")]) },
     Opt { key: "fps", cat: "Performance", label: "Editor frame limit", desc: "Limits scheduled editor and playtest redraws. Display refresh matches your monitor; Unlimited runs uncapped with Low latency presentation. Input and window changes can redraw immediately.", env: "RUSTUDIO_PERF_FPS", kind: OptKind::Choice(FPS_PRESETS) },
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    Opt { key: "fps_when_hot", cat: "Performance", label: "Frame limit when hot", desc: "30 FPS while the device reports that it is too hot, so it can cool down. Same as usual keeps the editor frame limit; the device may still slow down by itself.", env: "RUSTUDIO_PERF_FPS_WHEN_HOT", kind: OptKind::Choice(&[("30", "30 FPS"), ("usual", "Same as usual")]) },
     Opt { key: "present", cat: "Performance", label: "Presentation", desc: "Low latency shows each finished frame at the next screen refresh without waiting for one, like Studio, and paces redraws to the frame limit (the screen's refresh rate on Display refresh, or uncapped on Unlimited). Wait for vsync blocks each frame on the refresh. Applies after a restart.", env: "RUSTUDIO_PERF_PRESENT", kind: OptKind::Choice(&[("mailbox", "Low latency"), ("fifo", "Wait for vsync")]) },
     Opt { key: "idle", cat: "Performance", label: "Idle grass animation", desc: "Pauses grass animation redraws while the editor is idle.", env: "RUSTUDIO_PERF_IDLE", kind: OptKind::Choice(&[("animate", "Animate"), ("pause", "Pause when idle")]) },
     Opt { key: "background", cat: "Performance", label: "Hidden window", desc: "Keeps a running playtest and Team Create going while the window is on another workspace or minimized, without drawing (as Studio does behind other windows). Pause freezes them until the window shows again.", env: "RUSTUDIO_PERF_BACKGROUND", kind: OptKind::Choice(&[("run", "Keep running"), ("pause", "Pause")]) },
@@ -2197,6 +2199,18 @@ pub fn fps_limit_mode() -> FpsLimit {
         return FpsLimit::Display;
     };
     parse_fps_limit(&v).unwrap_or(FpsLimit::Display)
+}
+
+/// Whether a hot phone or tablet lowers the frame rate (on by default).
+pub fn fps_lowered_when_hot() -> bool {
+    #[cfg(any(target_os = "android", target_os = "ios", test))]
+    {
+        performance_value("fps_when_hot") != "usual"
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios", test)))]
+    {
+        true
+    }
 }
 
 /// The explicit numeric Editor frame limit in frames per second, if set.
