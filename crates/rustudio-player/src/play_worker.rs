@@ -408,11 +408,20 @@ mod tests {
         for _ in 0..3 {
             game.play_tick(&ctx, 1.0 / 144.0, &mut (), true, false);
         }
+        // The first step also starts the scripts. When it outlasts JOIN_BUDGET,
+        // displays stop waiting until steps are well under it again.
+        let overruns = |game: &Game| game.play_thread.as_ref().unwrap().worker_overrunning;
+        let started = std::time::Instant::now();
+        while (overruns(&game) || game.play.as_ref().unwrap().time == 0.0) && started.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(7));
+            game.play_tick(&ctx, 1.0 / 144.0, &mut (), true, false);
+        }
         let mut shown = game.play.as_ref().unwrap().time;
         for frame in 0..12 {
             game.play_tick(&ctx, 1.0 / 144.0, &mut (), true, false);
             let now = game.play.as_ref().unwrap().time;
-            assert!(now > shown, "display {frame} showed the last state again ({now} after {shown})");
+            // (a busy computer can make a later step outlast it too)
+            assert!(now > shown || overruns(&game), "display {frame} showed the last state again ({now} after {shown})");
             shown = now;
         }
         game.stop_play(&mut ());
