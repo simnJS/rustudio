@@ -6590,6 +6590,9 @@ impl Gui {
         // game's GUI (Roblox's docs). What a script selected can still be
         // activated or left (estimate); the core menu is not the game's.
         let game_nav = boolp(doc, gs, "GuiNavigationEnabled", true);
+        // AutoSelectGuiEnabled off: Select and `\` start no navigation, a
+        // script sets SelectedObject for that (Roblox's docs).
+        let auto_select = game_nav && boolp(doc, gs, "AutoSelectGuiEnabled", true);
         if toggle_nav {
             let mut sh = super::share();
             if !sh.ui_nav_toggle_disabled {
@@ -6608,7 +6611,7 @@ impl Gui {
                     sh.selection_visible = false;
                     drop(sh);
                     self.events.push(GuiEvent::Select(None));
-                } else if game_nav {
+                } else if auto_select {
                     let found = self.hit_iter().find(|h| is_selectable(h)).map(|h| h.r);
                     if let Some(hr) = found {
                         sh.selection_visible = true;
@@ -10859,6 +10862,17 @@ mod image_waiter_tests {
         // What a script selected can still be left.
         assert_eq!(navigated(off, true, false, true), Some("nothing"));
         assert_eq!(rustudio_core::doc::class_default("GuiService", "GuiNavigationEnabled"), Some(Variant::Bool(true)));
+    }
+
+    /// GuiService.AutoSelectGuiEnabled off: the Select button selects nothing
+    /// by itself, but navigation goes on from what a script selected.
+    #[test]
+    fn auto_select_gui_enabled_stops_only_the_first_selection() {
+        let off = Some("AutoSelectGuiEnabled");
+        assert_eq!(navigated(off, false, false, true), None);
+        assert_eq!(navigated(off, true, true, false), Some("b"));
+        assert_eq!(navigated(off, true, false, true), Some("nothing"));
+        assert_eq!(rustudio_core::doc::class_default("GuiService", "AutoSelectGuiEnabled"), Some(Variant::Bool(true)));
     }
 
     /// A button on a SurfaceGui takes a click but not mouse movement; one on a
